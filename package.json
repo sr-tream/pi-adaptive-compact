@@ -1,0 +1,25 @@
+{
+  "name": "pi-codex-compact-fork",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/pi-codex-compact"
+  ],
+  "scripts": {
+    "build": "npm --workspace @narumitw/pi-codex-compact run build",
+    "test": "vitest run packages/pi-codex-compact/test",
+    "typecheck": "npm --workspace @narumitw/pi-codex-compact run typecheck"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "1.12.0",
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-coding-agent": "1.12.0",
+    "@earendil-works/pi-tui": "1.12.0",
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  }
+}

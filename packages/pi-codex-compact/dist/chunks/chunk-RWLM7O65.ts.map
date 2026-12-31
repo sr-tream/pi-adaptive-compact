@@ -1,0 +1,7 @@
+{
+  "version": 3,
+  "sources": ["../../src/remote-shared.ts"],
+  "sourcesContent": ["import type { AssistantMessageEventStream, Usage } from \"@earendil-works/pi-ai\";\nimport { abortError } from \"./remote-types.js\";\n\nexport async function collectProviderUsage(\n  stream: AssistantMessageEventStream,\n  signal: AbortSignal,\n  onUsage?: (usage: Usage) => void,\n): Promise<Usage> {\n  let usage: Usage | undefined;\n  for await (const event of stream) {\n    if (event.type === \"done\") onUsage?.(event.message.usage);\n    if (event.type === \"error\") onUsage?.(event.error.usage);\n    if (signal.aborted) throw abortError();\n    if (event.type === \"error\") {\n      throw new Error(event.error.errorMessage ?? \"Responses compaction request failed\");\n    }\n    if (event.type === \"done\") usage = event.message.usage;\n  }\n  if (signal.aborted) throw abortError();\n  if (!usage) throw new Error(\"Responses provider stream ended without completion usage\");\n  return usage;\n}\n"],
+  "mappings": ";;;;;;;AAGA,eAAsB,qBACpB,QACA,QACA,SACgB;AAChB,MAAI;AACJ,mBAAiB,SAAS,QAAQ;AAChC,QAAI,MAAM,SAAS,OAAQ,WAAU,MAAM,QAAQ,KAAK;AACxD,QAAI,MAAM,SAAS,QAAS,WAAU,MAAM,MAAM,KAAK;AACvD,QAAI,OAAO,QAAS,OAAM,WAAW;AACrC,QAAI,MAAM,SAAS,SAAS;AAC1B,YAAM,IAAI,MAAM,MAAM,MAAM,gBAAgB,qCAAqC;AAAA,IACnF;AACA,QAAI,MAAM,SAAS,OAAQ,SAAQ,MAAM,QAAQ;AAAA,EACnD;AACA,MAAI,OAAO,QAAS,OAAM,WAAW;AACrC,MAAI,CAAC,MAAO,OAAM,IAAI,MAAM,0DAA0D;AACtF,SAAO;AACT;",
+  "names": []
+}
