@@ -2088,3 +2088,49 @@ export async function backgroundNativeSoftCompaction(
     onProgress,
   });
 }
+
+export async function softRepackMiddleCompaction(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  settings: Readonly<AdaptiveCompactSettings>,
+  policy: ResolvedSoftCompactionPolicy,
+  contextEntries: ProjectedEntries,
+  projectedTokens: number,
+  thresholdTokens: number,
+  signal: AbortSignal,
+  isCurrent: () => boolean,
+  onProgress?: SoftProgress,
+): Promise<ContextEditEntryDraft[] | undefined> {
+  const model = ctx.model;
+  if (!model) return undefined;
+  const repackSettings: AdaptiveCompactSettings = {
+    ...settings,
+    softCompaction: {
+      ...settings.softCompaction,
+      middleCompaction: { ...settings.softCompaction.middleCompaction, enabled: true },
+    },
+  };
+  const drafts = await runSoftPasses({
+    pi,
+    ctx,
+    model,
+    policy,
+    compress: [],
+    settings: repackSettings,
+    contextEntries,
+    projectedTokens,
+    thresholdTokens,
+    goalTokens: thresholdTokens,
+    passCount: 0,
+    passBudgetUsed: 0,
+    passBudgetLimit: 1,
+    background: false,
+    branch: ctx.sessionManager.getBranch(),
+    pendingTargets: new Set(),
+    signal,
+    isCurrent,
+    onProgress,
+  });
+  if (!drafts) return undefined;
+  return drafts.filter((draft): draft is ContextEditEntryDraft => draft.type === "context_edit");
+}

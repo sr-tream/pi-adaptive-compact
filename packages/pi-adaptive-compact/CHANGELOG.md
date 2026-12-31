@@ -1,4 +1,8 @@
-# @narumitw/pi-codex-compact
+# Changelog
+
+## Fork release (pi-adaptive-compact)
+
+Forked from `@narumitw/pi-codex-compact`. Local changes include adaptive remote/native compaction routing, staged native compaction, optional soft compaction with middle chunks and background preparation, checkpoint repack via a dedicated or selected model, and the `/adaptive-compact` command with `pi-adaptive-compact.json` settings. The entries below are inherited upstream history.
 
 ## 0.57.4
 

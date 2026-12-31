@@ -26,6 +26,8 @@ Use JSON booleans for switches and integers for numeric settings. The ranges bel
 | `replacementTokenBudget` | `64000` | Allow 8,000–128,000 tokens. Context Management needs room for the entire output after the checkpoint. |
 | `notifyOnFallback` | `true` | Keep warnings on so fallback does not hide protocol or permission problems. |
 | `checkpointRecovery` | `"summarize"` (Responses only) | Explicitly select `"summarize"` to also allow [native recovery](#checkpoint-recovery), or `"cancel"` to prevent new recovery requests. |
+| `checkpointRepack.enabled` | `false` | On an incompatible model switch in a session with an active remote checkpoint, repack the hidden local history into a new local compaction boundary on the next request. |
+| `checkpointRepack.model` | selected model | Optional `"self"` or `{ "provider": "...", "model": "..." }` model used for middle soft compaction during checkpoint repack. Omitted means the currently selected model. |
 
 If you cannot save settings:
 
@@ -53,6 +55,12 @@ Remove the key and run `/reload` to restore the default. In RPC, `/adaptive-comp
 Choosing a model does not start inference. On first use, recovery can cost an extra request to the issuing provider, store plaintext in the session and send it to another provider. Native summarization can also consume quota. See [Responses fallback risks](../README.md#checkpoint-recovery).
 
 Recovery permission does not authorize dropping the checkpoint's history. Only a confirmed issuer outage (HTTP 503) during [native compaction](./architecture.md#native-handoff) can prompt in the TUI. Keep the checkpoint (first option), or accept visible-only compaction for this attempt. Missing history will not return automatically. RPC, JSON and print modes never prompt and cancel instead. Authentication errors, unknown failures and oversized summaries do not offer this choice.
+
+## Checkpoint repack
+
+When `checkpointRepack.enabled` is true and the active remote checkpoint cannot replay on the newly selected model, the next model request attempts to repack the checkpoint locally instead of leaving the session stuck on the opaque boundary. This runs independently of `checkpointRecovery`, permanently replaces the remote checkpoint boundary with a standard local compaction boundary, and validates that the incoming request matches the session projection before writing anything. Request-time transformations (for example redaction or injected messages) cause repacking to be skipped in favor of normal recovery.
+
+The extension reconstructs the latest local history (preserving prior local compaction summaries and branch summaries), estimates the complete restored context including system prompt and active tool declarations, and only commits if the final projected context fits Pi's threshold. If the restored history already fits, repack skips summarization entirely. Otherwise it runs **middle compaction only** with `checkpointRepack.model` (or the selected model when omitted), even if `softCompaction.middleCompaction.enabled` is false: thinking/tool block compression is skipped for speed, and the middle pass targets only enough reduction to reach the threshold. The repack model — whether explicitly configured or the default selected model — receives **candidate-chunk excerpts from all eligible restored chunks** during middle selection, and selected chunk contents during summarization, so configure privacy expectations accordingly. `checkpointRepack.model` requests are recorded under `adaptive-compact:soft` usage. Request-time system injections or transformations are validated before repacking; unsupported layouts skip repack and fall back to normal recovery. If repacking cannot reach the threshold or fails, active-branch writes are rolled back by restoring the original persisted session-file snapshot and reloading it. Normal checkpoint recovery/transfer then runs as fallback.
 
 ## Soft compaction
 

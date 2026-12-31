@@ -11,6 +11,11 @@ export const MAX_SETTINGS_BYTES = 64 * 1024;
 export type SoftCompactionPart = "reasoning" | "toolResults";
 export type SoftCompactionSummarizer = "self" | { provider: string; model: string };
 
+export interface CheckpointRepackSettings {
+  enabled: boolean;
+  model?: SoftCompactionSummarizer;
+}
+
 export interface SoftCompactionModelPolicy {
   compress: SoftCompactionPart[];
   summarizer?: SoftCompactionSummarizer;
@@ -78,6 +83,7 @@ export interface AdaptiveCompactSettings {
   replacementTokenBudget: number;
   notifyOnFallback: boolean;
   checkpointRecovery: "summarize" | "cancel";
+  checkpointRepack: CheckpointRepackSettings;
   softCompaction: SoftCompactionSettings;
 }
 
@@ -121,6 +127,7 @@ export const DEFAULT_ADAPTIVE_COMPACT_SETTINGS: Readonly<AdaptiveCompactSettings
   replacementTokenBudget: 64_000,
   notifyOnFallback: true,
   checkpointRecovery: "summarize",
+  checkpointRepack: Object.freeze({ enabled: false }),
   softCompaction: DEFAULT_SOFT_COMPACTION_SETTINGS,
 });
 
@@ -477,6 +484,21 @@ function normalizeApiProfiles(value: unknown): Record<string, "codex-responses-v
   return profiles;
 }
 
+function normalizeCheckpointRepackSettings(value: unknown): CheckpointRepackSettings | undefined {
+  if (value === undefined) return { enabled: DEFAULT_ADAPTIVE_COMPACT_SETTINGS.checkpointRepack.enabled };
+  if (!isRecord(value) || !Object.keys(value).every((key) => key === "enabled" || key === "model")) return undefined;
+  if (Object.hasOwn(value, "enabled") && typeof value.enabled !== "boolean") return undefined;
+  const settings: CheckpointRepackSettings = {
+    enabled: typeof value.enabled === "boolean" ? value.enabled : false,
+  };
+  if (Object.hasOwn(value, "model")) {
+    const model = normalizeSoftSummarizer(value.model);
+    if (!model) return undefined;
+    settings.model = model;
+  }
+  return settings;
+}
+
 export function normalizeAdaptiveCompactSettings(value: unknown): AdaptiveCompactSettings | undefined {
   if (!isRecord(value)) return undefined;
   for (const field of ["enabled", "asyncCompaction", "asyncCompactionRootOnly", "notifyOnFallback"]) {
@@ -510,8 +532,13 @@ export function normalizeAdaptiveCompactSettings(value: unknown): AdaptiveCompac
     Object.hasOwn(value, "softCompaction") ? value.softCompaction : undefined,
   );
   if (!softCompaction) return undefined;
+  const checkpointRepack = normalizeCheckpointRepackSettings(
+    Object.hasOwn(value, "checkpointRepack") ? value.checkpointRepack : undefined,
+  );
+  if (!checkpointRepack) return undefined;
   return {
     checkpointRecovery: value.checkpointRecovery === "cancel" ? "cancel" : "summarize",
+    checkpointRepack,
     enabled: typeof value.enabled === "boolean" ? value.enabled : DEFAULT_ADAPTIVE_COMPACT_SETTINGS.enabled,
     protocol:
       value.protocol === "remote-v2" ||

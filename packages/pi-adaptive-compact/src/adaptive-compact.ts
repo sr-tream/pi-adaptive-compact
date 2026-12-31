@@ -1,3 +1,5 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { type Api, getSystemMessageText, type Model } from "@earendil-works/pi-ai";
 import {
@@ -33,6 +35,7 @@ import {
 } from "./checkpoint-portability.js";
 import { projectedKeptMessages, projectSessionCheckpointContext } from "./checkpoint-projection.js";
 import { recoverCheckpoint, summarizeCheckpoint, summaryPrefix } from "./checkpoint-recovery.js";
+import { mergedRepackMessages, repackRemoteCheckpoint } from "./checkpoint-repack.js";
 import { compactionFailureDetail, compactionFailureMessage } from "./compaction-failure.js";
 import { captureCompactionBranch, waitForCompaction } from "./compaction-ownership.js";
 import {
@@ -1329,6 +1332,185 @@ export function createAdaptiveCompactExtension(
         }
       }
       if (!settings.enabled) return undefined;
+      const repackCheckpoint = activeCheckpoint(ctx);
+      if (
+        repackCheckpoint &&
+        settings.checkpointRepack.enabled &&
+        !isCheckpointCompatible(repackCheckpoint.details, ctx.model, settings) &&
+        !ctx.signal?.aborted &&
+        typeof (ctx.sessionManager as unknown as { buildSessionProjection?: unknown }).buildSessionProjection ===
+          "function"
+      ) {
+        const repackSession = ctx.sessionManager as unknown as {
+          getBranch(): SessionEntry[];
+          buildSessionProjection(): { messages: AgentMessage[] };
+        };
+        const repackBranch = repackSession.getBranch();
+        const repackProjection = repackSession.buildSessionProjection().messages;
+        let firstNonSystem = event.messages.findIndex((message) => message.role !== "system");
+        if (firstNonSystem < 0) firstNonSystem = event.messages.length;
+        const requestSystemMessages = event.messages.slice(0, firstNonSystem);
+        const hasLateSystem = event.messages
+          .slice(firstNonSystem)
+          .some((message) => message.role === "system");
+        const incomingNonSystem = event.messages.filter((message) => message.role !== "system");
+        const projectionNonSystem = repackProjection.filter((message) => message.role !== "system");
+        if (!hasLateSystem && isDeepStrictEqual(incomingNonSystem, projectionNonSystem)) {
+        const repackOwner = ownerFor(ctx);
+        if (!repackOwner.controller.signal.aborted) {
+          cancelOperation(ctx);
+          const operation = new AbortController();
+          repackOwner.operation = operation;
+          const signal = AbortSignal.any([
+            repackOwner.controller.signal,
+            operation.signal,
+            ...(ctx.signal ? [ctx.signal] : []),
+          ]);
+          const model = ctx.model;
+          const branchPrefix = JSON.stringify(repackBranch);
+          const branchLength = repackBranch.length;
+          const systemPrompt = ctx.getSystemPrompt();
+          const settingsSnapshot = JSON.stringify(settings);
+          const branchUnchangedExceptUsage = () => {
+            const current = ctx.sessionManager.getBranch();
+            if (current.length < branchLength) return false;
+            if (JSON.stringify(current.slice(0, branchLength)) !== branchPrefix) return false;
+            return current.slice(branchLength).every((entry) => entry.type === "usage");
+          };
+          const stillCurrent = () =>
+            !signal.aborted &&
+            owners.get(ctx.sessionManager) === repackOwner &&
+            repackOwner.operation === operation &&
+            repackOwner.sessionId === ctx.sessionManager.getSessionId() &&
+            ctx.model === model &&
+            JSON.stringify(settingsRuntime.get().settings) === settingsSnapshot &&
+            ctx.getSystemPrompt() === systemPrompt &&
+            branchUnchangedExceptUsage();
+          const ownsRepackStatus = () =>
+            owners.get(ctx.sessionManager) === repackOwner && repackOwner.operation === operation;
+          let cancelled = false;
+          try {
+            ctx.ui.setStatus(STATUS_KEY, "Repacking remote compaction…");
+            const result = await waitForCompaction(
+              repackRemoteCheckpoint(pi, ctx, settings, signal, stillCurrent, (step, total) => {
+                if (ownsRepackStatus() && !signal.aborted) {
+                  ctx.ui.setStatus(
+                    STATUS_KEY,
+                    step === 0
+                      ? "Repacking remote compaction…"
+                      : total !== undefined && total > 0
+                        ? `Repacking remote compaction ${step}/${total}…`
+                        : `Repacking remote compaction ${step}…`,
+                  );
+                }
+              }, requestSystemMessages),
+              signal,
+            );
+            if (result) {
+              if (!stillCurrent()) {
+                cancelled = true;
+                return undefined;
+              }
+              const manager = ctx.sessionManager as unknown as {
+                appendContextEdit?: (targetId: string, replacement: unknown) => string;
+                appendCompaction?: (
+                  summary: string,
+                  firstKeptEntryId: string,
+                  tokensBefore: number,
+                  details?: unknown,
+                  fromHook?: boolean,
+                ) => string;
+                branch?: (id: string) => void;
+                resetLeaf?: () => void;
+                setSessionFile?: (file: string) => void;
+                getSessionFile?: () => string | undefined;
+              };
+              const commitBranch = ctx.sessionManager.getBranch();
+              const previousLeafId = commitBranch.at(-1)?.id ?? null;
+              const sessionFile = manager.getSessionFile?.();
+              let originalSessionBytes: Buffer | undefined;
+              if (sessionFile) {
+                if (typeof manager.setSessionFile !== "function") {
+                  throw new Error("The active session manager cannot safely roll back persisted repack writes");
+                }
+                originalSessionBytes = readFileSync(sessionFile);
+              }
+              if (
+                typeof manager.appendContextEdit !== "function" ||
+                typeof manager.appendCompaction !== "function" ||
+                (!sessionFile && previousLeafId !== null && typeof manager.branch !== "function") ||
+                (!sessionFile && previousLeafId === null && typeof manager.resetLeaf !== "function")
+              ) {
+                throw new Error("The active session manager cannot safely store repacked context");
+              }
+              const targetIds = new Set(repackBranch.map((entry) => entry.id));
+              for (const edit of result.edits) {
+                if (!targetIds.has(edit.targetId)) throw new Error("Repack target is not on the active branch");
+                if (edit.replacement !== null && typeof edit.replacement !== "object") {
+                  throw new Error("Repack edit replacement is invalid");
+                }
+              }
+              let attemptedWrite = false;
+              try {
+                for (const edit of result.edits) {
+                  attemptedWrite = true;
+                  manager.appendContextEdit(edit.targetId, edit.replacement);
+                }
+                attemptedWrite = true;
+                manager.appendCompaction(
+                  result.summary,
+                  result.firstKeptEntryId,
+                  result.tokensBefore,
+                  result.details,
+                  true,
+                );
+              } catch (error) {
+                if (attemptedWrite) {
+                  try {
+                    if (sessionFile && originalSessionBytes) {
+                      writeFileSync(sessionFile, originalSessionBytes);
+                      manager.setSessionFile?.(sessionFile);
+                    } else if (previousLeafId === null) {
+                      manager.resetLeaf?.();
+                    } else {
+                      manager.branch?.(previousLeafId);
+                    }
+                  } catch {
+                    // Keep the original write error; repo state is already compromised.
+                  }
+                }
+                throw error;
+              }
+              const modelLabel = settings.checkpointRepack.model ?? "selected model";
+              if (ctx.hasUI) {
+                ctx.ui.notify(
+                  `Remote compaction checkpoint repacked locally using ${typeof modelLabel === "string" ? "the selected model" : `${modelLabel.provider}/${modelLabel.model}`}${result.usedMiddleCompaction ? " (middle soft compaction)" : ""}.`,
+                  "info",
+                );
+              }
+              const projection = ctx.sessionManager.buildSessionProjection();
+              return { messages: mergedRepackMessages(requestSystemMessages, projection.messages) };
+            }
+          } catch (error) {
+            if (stillCurrent() && ctx.hasUI) {
+              ctx.ui.notify(
+                `Checkpoint repack failed; trying normal checkpoint recovery. ${terminalText(error instanceof Error ? error.message : String(error))}`,
+                "warning",
+              );
+            }
+            if (!stillCurrent()) cancelled = true;
+          } finally {
+            const owned = owners.get(ctx.sessionManager) === repackOwner && repackOwner.operation === operation;
+            if (owned) {
+              repackOwner.operation = undefined;
+              if (!repackOwner.controller.signal.aborted) ctx.ui.setStatus(STATUS_KEY, undefined);
+            }
+            operation.abort();
+          }
+          if (cancelled) return undefined;
+        }
+        }
+      }
       const route = resolveCompactionRoute(ctx.model, settings);
       if (route.kind === "native") {
         if (state?.turnModel && state.turnModel !== ctx.model) return;
@@ -1495,15 +1677,23 @@ export function createAdaptiveCompactExtension(
       providerWarnings.add(key);
       if (ctx.hasUI) {
         const native = resolveCompactionRoute(event.model, settings).kind === "native";
-        const guidance = allowsNativeRecovery(settingsRuntime.get())
-          ? "On a verified native model, the next request or compaction uses a plaintext summary. Recovery may call the issuer and store the summary in the session."
-          : "Only recent messages are available. To compact, explicitly select Summarize in /adaptive-compact, switch back to the issuer, or use /tree before the checkpoint.";
-        ctx.ui.notify(
-          native
-            ? guidance
-            : "The active Responses checkpoint cannot replay directly on this provider/API. For a compatible API/profile, the next request transfers it through its issuing provider as a plaintext summary; otherwise only the fallback marker and recent messages remain available.",
-          "warning",
-        );
+        const repack = settings.checkpointRepack;
+        const repackModel = repack.model;
+        const repackLabel =
+          !repackModel || repackModel === "self"
+            ? "the selected model (candidate chunk excerpts from all eligible restored chunks may be sent to the selected model's provider)"
+            : `${repackModel.provider}/${repackModel.model} (candidate chunk excerpts from all eligible restored chunks may be sent to that provider)`;
+        const guidance =
+          repack.enabled && native
+            ? `The active Responses checkpoint cannot replay directly on this model. The next request will attempt to repack the hidden local history into a local compaction boundary using ${repackLabel}.`
+            : allowsNativeRecovery(settingsRuntime.get())
+              ? "On a verified native model, the next request or compaction uses a plaintext summary. Recovery may call the issuer and store the summary in the session."
+              : "Only recent messages are available. To compact, explicitly select Summarize in /adaptive-compact, switch back to the issuer, or use /tree before the checkpoint.";
+        const remoteGuidance =
+          repack.enabled && !native
+            ? `The active Responses checkpoint cannot replay directly on this provider/API. The next request will attempt local repack using ${repackLabel} instead of issuer transfer.`
+            : "The active Responses checkpoint cannot replay directly on this provider/API. For a compatible API/profile, the next request transfers it through its issuing provider as a plaintext summary; otherwise only the fallback marker and recent messages remain available.";
+        ctx.ui.notify(native ? guidance : remoteGuidance, "warning");
       }
     });
 

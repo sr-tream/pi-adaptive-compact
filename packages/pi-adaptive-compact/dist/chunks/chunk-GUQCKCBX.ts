@@ -74,6 +74,7 @@ var DEFAULT_ADAPTIVE_COMPACT_SETTINGS = Object.freeze({
   replacementTokenBudget: 64e3,
   notifyOnFallback: true,
   checkpointRecovery: "summarize",
+  checkpointRepack: Object.freeze({ enabled: false }),
   softCompaction: DEFAULT_SOFT_COMPACTION_SETTINGS
 });
 var TOP_LEVEL_LIMITS = Object.freeze({
@@ -367,6 +368,20 @@ function normalizeApiProfiles(value) {
   }
   return profiles;
 }
+function normalizeCheckpointRepackSettings(value) {
+  if (value === void 0) return { enabled: DEFAULT_ADAPTIVE_COMPACT_SETTINGS.checkpointRepack.enabled };
+  if (!isRecord(value) || !Object.keys(value).every((key) => key === "enabled" || key === "model")) return void 0;
+  if (Object.hasOwn(value, "enabled") && typeof value.enabled !== "boolean") return void 0;
+  const settings = {
+    enabled: typeof value.enabled === "boolean" ? value.enabled : false
+  };
+  if (Object.hasOwn(value, "model")) {
+    const model = normalizeSoftSummarizer(value.model);
+    if (!model) return void 0;
+    settings.model = model;
+  }
+  return settings;
+}
 function normalizeAdaptiveCompactSettings(value) {
   if (!isRecord(value)) return void 0;
   for (const field of ["enabled", "asyncCompaction", "asyncCompactionRootOnly", "notifyOnFallback"]) {
@@ -387,8 +402,13 @@ function normalizeAdaptiveCompactSettings(value) {
     Object.hasOwn(value, "softCompaction") ? value.softCompaction : void 0
   );
   if (!softCompaction) return void 0;
+  const checkpointRepack = normalizeCheckpointRepackSettings(
+    Object.hasOwn(value, "checkpointRepack") ? value.checkpointRepack : void 0
+  );
+  if (!checkpointRepack) return void 0;
   return {
     checkpointRecovery: value.checkpointRecovery === "cancel" ? "cancel" : "summarize",
+    checkpointRepack,
     enabled: typeof value.enabled === "boolean" ? value.enabled : DEFAULT_ADAPTIVE_COMPACT_SETTINGS.enabled,
     protocol: value.protocol === "remote-v2" || value.protocol === "responses-compact" || value.protocol === "context-management" ? value.protocol : DEFAULT_ADAPTIVE_COMPACT_SETTINGS.protocol,
     asyncCompaction: Object.hasOwn(value, "asyncCompaction") && value.asyncCompaction === true,
@@ -539,4 +559,4 @@ export {
   resolveSoftCompactionPolicy,
   createAdaptiveCompactSettingsRuntime
 };
-//# sourceMappingURL=chunk-ZTHEKNWK.ts.map
+//# sourceMappingURL=chunk-GUQCKCBX.ts.map

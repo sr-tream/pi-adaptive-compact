@@ -49,5 +49,10 @@
     "@types/node": "26.6.12",
     "esbuild": "0.28.2",
     "typescript": "7.1.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sr-tream/pi-adaptive-compact",
+    "directory": "packages/pi-adaptive-compact"
   }
 }

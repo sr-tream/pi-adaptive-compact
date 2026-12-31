@@ -127,6 +127,25 @@ For backends supporting server-side compaction, choose **Context Management (exp
 
 Recovery costs an extra inference request and the summary can omit facts. If recovery is cancelled, compaction stops, or a visible-only summary was already saved, switch back to the issuing provider or use `/tree` to branch before the blocked point; keep backups if the transcript is missing. RPC/JSON/print modes never prompt and cancel instead. See [docs/architecture.md](./docs/architecture.md#native-handoff) and [docs/settings.md](./docs/settings.md#checkpoint-recovery).
 
+### Local checkpoint repack
+
+For sessions that get stuck after switching away from an opaque remote checkpoint, enable local repacking:
+
+```json
+{
+  "checkpointRepack": {
+    "enabled": true,
+    "model": { "provider": "opencode-go", "model": "deepseek-v4.1-flash" }
+  }
+}
+```
+
+**When it runs:** after an incompatible model switch in a session with an active remote checkpoint, the normal warning appears; the next request attempts to reconstruct the hidden local history and replace the opaque boundary with a standard local compaction boundary. This happens independently of `checkpointRecovery` and permanently replaces the remote boundary (recovery through the original issuer is no longer needed for that boundary).
+
+**What is sent:** repacking first estimates the restored context. If it already fits below Pi's compaction threshold, no summarization model is called. Otherwise only middle soft compaction is used (no thinking/tool block compression) with `checkpointRepack.model`, or with the selected model when the setting is omitted. Middle compaction is used for repack even if `softCompaction.middleCompaction.enabled` is false; this is the Claude/Anthropic tool-result-only exception. Middle selection sends candidate-chunk excerpts from all eligible restored chunks to the repack model, and the summarizer then receives the selected chunks. This applies both to an explicitly configured `checkpointRepack.model` and to the default selected model, whose provider may be external. If the incoming request contains request-time system injections or transformations that cannot be safely preserved, repacking is skipped and normal recovery is attempted.
+
+**Failure behavior:** if the restored context still cannot fit the threshold, the model fails, or the session changes during repacking, no boundary is committed (or a partial commit is rolled back on the active branch) and normal checkpoint recovery/transfer logic runs as fallback.
+
 ## Migrating from `pi-codex-compact`
 
 This fork was previously developed as `pi-codex-compact`:

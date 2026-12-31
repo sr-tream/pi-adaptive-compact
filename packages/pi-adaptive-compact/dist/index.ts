@@ -23,13 +23,15 @@ import {
   resolveCompactionRoute,
   resolveSoftCompactionPolicy,
   terminalText
-} from "./chunks/chunk-ZTHEKNWK.ts";
+} from "./chunks/chunk-GUQCKCBX.ts";
 
 // src/adaptive-compact.ts
+import { readFileSync, writeFileSync } from "node:fs";
+import { isDeepStrictEqual as isDeepStrictEqual3 } from "node:util";
 import { getSystemMessageText as getSystemMessageText4 } from "@earendil-works/pi-ai";
 import {
   convertToLlm as convertToLlm5,
-  DEFAULT_COMPACTION_SETTINGS as DEFAULT_COMPACTION_SETTINGS3,
+  DEFAULT_COMPACTION_SETTINGS as DEFAULT_COMPACTION_SETTINGS4,
   shouldCompact as shouldCompact3
 } from "@earendil-works/pi-coding-agent";
 
@@ -1368,410 +1370,34 @@ ${modifiedFiles.join("\n")}
   };
 }
 
-// src/native-handoff.ts
-import { createHash as createHash4 } from "node:crypto";
-import { isDeepStrictEqual as isDeepStrictEqual2 } from "node:util";
-import {
-  buildSessionContext as buildSessionContext3
-} from "@earendil-works/pi-coding-agent";
-
-// src/native-summary.ts
-import {
-  contentText as contentText2,
-  getCurrentSystemMessage,
-  getSystemMessageText as getSystemMessageText2,
-  getToolStateChanges,
-  PI_ATTRIBUTION
-} from "@earendil-works/pi-ai";
+// src/checkpoint-repack.ts
 import {
   buildSessionProjection as buildSessionProjection2,
-  compact,
-  convertToLlm as convertToLlm3,
-  estimateTokens,
-  SettingsManager,
-  VERSION
+  DEFAULT_COMPACTION_SETTINGS as DEFAULT_COMPACTION_SETTINGS3,
+  estimateTokens as estimateTokens2
 } from "@earendil-works/pi-coding-agent";
-var CONTEXT_HEADROOM_TOKENS = 4096;
-var REQUEST_OVERHEAD_BYTES = 4096;
-function requestSize(messages) {
-  let imageBytes = 0;
-  let imageTokens = 0;
-  const visible = messages.map((message) => {
-    if (message.role === "toolResult" || message.role === "user") {
-      if (Array.isArray(message.content)) {
-        for (const block of message.content) {
-          if (block.type !== "image") continue;
-          imageBytes += Buffer.byteLength(block.data);
-          imageTokens += estimateTokens({ role: "user", content: [block], timestamp: 0 });
-        }
-      }
-      if (message.role === "toolResult")
-        return { ...message, details: void 0, nestedCalls: void 0, usage: void 0 };
-    }
-    return message;
-  });
-  const bytes = Buffer.byteLength(JSON.stringify(visible));
-  const tokens = Math.max(
-    Math.ceil((bytes - imageBytes) / 3) + imageTokens,
-    messages.reduce((sum, message) => sum + estimateTokens(message), 0)
-  );
-  return { bytes, tokens };
-}
-async function nativeSummary(ctx, event, recovered, signal, isCurrent, pi) {
-  const checkCurrent = () => {
-    signal.throwIfAborted();
-    if (!isCurrent()) throw new Error("Native compaction ownership changed");
-  };
-  checkCurrent();
-  const { model } = ctx;
-  if (!model || !recovered.trim()) throw new Error("Missing native model or recovered summary");
-  const { previousSummary: _, ...preparation } = event.preparation;
-  const prefixOnly = preparation.isSplitTurn && preparation.turnPrefixMessages.length > 0 && !preparation.messagesToSummarize.length;
-  const { reserveTokens } = preparation.settings;
-  const window = ctx.getContextUsage()?.contextWindow ?? model.contextWindow;
-  const maxBytes = model.inputLimits?.maxRequestBytes;
-  if (![model.contextWindow, window, model.maxTokens].every((n) => Number.isSafeInteger(n) && n > 0) || !Number.isSafeInteger(reserveTokens) || reserveTokens < 0 || maxBytes !== void 0 && (!Number.isSafeInteger(maxBytes) || maxBytes <= 0))
-    throw new Error("Unknown native context budget");
-  const budget = Math.min(model.contextWindow, window) - reserveTokens - CONTEXT_HEADROOM_TOKENS;
-  const checkSize = (messages) => {
-    const { bytes, tokens } = requestSize(messages);
-    if (!(tokens <= budget) || maxBytes !== void 0 && bytes + REQUEST_OVERHEAD_BYTES > maxBytes)
-      throw new Error("Native compaction exceeds the target context budget");
-  };
-  const { branchEntries } = event;
-  const kept = projectedKeptMessages(branchEntries, branchEntries.at(-1)?.id ?? null, preparation.firstKeptEntryId);
-  const saved = getCurrentSystemMessage(buildSessionProjection2(branchEntries).messages);
-  const prompt = ctx.getSystemPrompt();
-  const changes = getToolStateChanges(saved?.toolsAdded ?? [], activeTools(pi));
-  const checkSummary = (summary2) => {
-    if (Buffer.byteLength(summary2) > MAX_COMPACTION_ITEM_BYTES)
-      throw new Error("Native summary exceeds the size limit");
-    checkSize(
-      convertToLlm3([
-        ...saved ? [saved] : [],
-        {
-          role: "system",
-          content: saved && getSystemMessageText2(saved) === prompt ? "" : prompt,
-          ...changes,
-          timestamp: 0
-        },
-        { role: "compactionSummary", summary: summary2, tokensBefore: preparation.tokensBefore, timestamp: 0 },
-        ...kept
-      ])
-    );
-  };
-  checkSummary(recovered);
-  const { retry, httpIdleTimeoutMs, websocketConnectTimeoutMs } = pi.getSettings();
-  const settings = SettingsManager.inMemory({ retry, httpIdleTimeoutMs, websocketConnectTimeoutMs });
-  const provider = settings.getProviderRetrySettings();
-  const stream = async (target, context, options) => {
-    checkCurrent();
-    checkSize(context.messages);
-    const response = ctx.modelRegistry.streamSimple(target, context, {
-      ...options,
-      ...provider,
-      identity: { userAgent: "detailed", version: VERSION, client: "pi-coding-agent", attribution: PI_ATTRIBUTION },
-      timeoutMs: provider.timeoutMs ?? (settings.getHttpIdleTimeoutMs() || 2147483647),
-      websocketConnectTimeoutMs: settings.getWebSocketConnectTimeoutMs(),
-      transformHeaders(headers) {
-        checkCurrent();
-        return headers;
-      }
-    });
-    const message = await response.result();
-    checkCurrent();
-    if (message.stopReason !== "error" && (message.stopReason !== "stop" || message.content.some((block) => block.type !== "text" && block.type !== "thinking") || !contentText2(message.content).trim()))
-      throw new Error("Native compaction returned an incomplete summary");
-    return response;
-  };
-  const result = await waitForCompaction(
-    compact(
-      prefixOnly ? { ...preparation, previousSummary: recovered } : preparation,
-      model,
-      void 0,
-      void 0,
-      event.customInstructions,
-      signal,
-      ctx.thinkingLevel,
-      stream,
-      void 0,
-      settings.getRetrySettings()
-    ),
-    signal
-  );
-  checkCurrent();
-  const prefix = `${recovered}
-
-`;
-  const summary = prefixOnly ? result.summary : prefix + result.summary;
-  if (!summary.startsWith(prefix)) throw new Error("Native compaction dropped the previous summary");
-  checkSummary(summary);
-  return { ...result, summary };
-}
-
-// src/native-handoff.ts
-function safeText(checkpoint, summary) {
-  return !summary.includes(checkpointMarker(checkpoint.details.checkpointId)) && !checkpoint.details.replacementHistory.some(
-    ({ encrypted_content }) => typeof encrypted_content === "string" && encrypted_content && summary.includes(encrypted_content)
-  );
-}
-function verifiedTarget(ctx) {
-  const model = ctx.model;
-  if (!model?.api || model.api === "pi-virtual" || !model.id || !model.provider || !model.baseUrl || !Number.isSafeInteger(model.contextWindow) || model.contextWindow <= 0 || !Number.isSafeInteger(model.maxTokens) || model.maxTokens <= 0)
-    return;
-  const registered = ctx.modelRegistry.find(model.provider, model.id);
-  const provider = ctx.modelRegistry.getProvider(model.provider);
-  if (registered?.provider === model.provider && registered.id === model.id && registered.api === model.api && registered.baseUrl === model.baseUrl && provider?.id === model.provider && typeof provider.streamSimple === "function" && typeof ctx.modelRegistry.streamSimple === "function")
-    return provider;
-}
-function cacheKey(ctx, checkpoint, summary) {
-  return createHash4("sha256").update(
-    JSON.stringify([
-      ctx.sessionManager.getSessionId(),
-      ctx.model,
-      checkpoint.entry.id,
-      checkpoint.details.checkpointId,
-      summary
-    ])
-  ).digest("hex");
-}
-function stopNativeCacheWarm(ctx, owner, authorized) {
-  const entries = ctx.sessionManager.getBranch();
-  const checkpoint = latestCheckpoint(entries);
-  if (!checkpoint) return false;
-  const summary = savedPlaintextCheckpoint(entries, checkpoint);
-  if (!summary) return !!owner?.nativeCache;
-  return !authorized || !owner?.nativeCache || owner.controller.signal.aborted || owner.nativeCache.target !== verifiedTarget(ctx) || owner.nativeCache.key !== cacheKey(ctx, checkpoint, summary);
-}
-function verifiedPreparation(event, messages, checkpoint) {
-  const { branchEntries, preparation } = event;
-  const hasPrefix = preparation.turnPrefixMessages.length > 0;
-  const kept = projectedKeptMessages(branchEntries, branchEntries.at(-1)?.id ?? null, preparation.firstKeptEntryId);
-  return preparation.previousSummary === checkpoint.entry.summary && preparation.firstKeptEntryId !== checkpoint.entry.id && Number.isSafeInteger(preparation.settings.reserveTokens) && preparation.settings.reserveTokens >= 0 && preparation.isSplitTurn === hasPrefix && preparation.messagesToSummarize.length + preparation.turnPrefixMessages.length > 0 && isDeepStrictEqual2(
-    [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages, ...kept],
-    messages.filter((m) => m.role !== "compactionSummary" && m.role !== "system")
-  );
-}
-async function withTimeout(signal, ms, work) {
-  const deadline = new AbortController();
-  const combined = AbortSignal.any([signal, deadline.signal]);
-  const timer = setTimeout(() => deadline.abort(), ms);
-  try {
-    return await waitForCompaction(work(combined), combined);
-  } finally {
-    clearTimeout(timer);
-    deadline.abort();
-  }
-}
-var NativeHandoff = class {
-  constructor(pi, runtime, owner, fetch) {
-    this.pi = pi;
-    this.runtime = runtime;
-    this.owner = owner;
-    this.fetch = fetch;
-  }
-  pi;
-  runtime;
-  owner;
-  fetch;
-  controller = new AbortController();
-  pending;
-  failed;
-  compacting = false;
-  cancel() {
-    this.controller.abort();
-  }
-  async recover(ctx, checkpoint, marker, signal, current) {
-    const { settings } = this.runtime.get();
-    const { provider, modelId, checkpointId } = checkpoint.details;
-    const issuer = ctx.modelRegistry.getProvider(provider);
-    const issuerModel = ctx.modelRegistry.find(provider, modelId);
-    if (!issuer || issuer.id !== provider || issuerModel?.provider !== provider || issuerModel.id !== modelId || !issuerModel.baseUrl || !Number.isSafeInteger(issuerModel.maxTokens) || issuerModel.maxTokens <= 0)
-      throw new Error("Unverified checkpoint issuer");
-    const issuerIdentity = JSON.stringify(issuerModel);
-    const sameIssuer = () => issuer === ctx.modelRegistry.getProvider(provider) && issuerIdentity === JSON.stringify(ctx.modelRegistry.find(provider, modelId));
-    const owned = () => !signal.aborted && current() && sameIssuer();
-    const request = await checkpointIssuerRequest(
-      ctx,
-      checkpoint,
-      [marker],
-      settings,
-      signal,
-      owned,
-      this.fetch,
-      "native-handoff"
-    );
-    if (!owned()) throw new Error("Checkpoint ownership changed");
-    const entryId = checkpoint.entry.id;
-    let result;
-    try {
-      result = await summarizeCheckpoint(request, {
-        maxTokens: Math.min(request.model.maxTokens, settings.replacementTokenBudget)
-      });
-    } catch (error) {
-      if (!(error instanceof CheckpointUnavailableError) || !owned()) throw error;
-      return { sameIssuer };
-    }
-    const { summary, usage } = result;
-    const secrets = Object.values({ ...request.headers, ...request.env });
-    if (!owned() || !safeText(checkpoint, summary) || request.apiKey && summary.includes(request.apiKey) || secrets.some((value) => typeof value === "string" && value.length >= 8 && summary.includes(value)))
-      throw new Error("Unsafe checkpoint recovery");
-    this.pi.appendEntry(PLAINTEXT_CHECKPOINT_TYPE, { entryId, checkpointId, summary });
-    this.pi.appendUsage?.({ kind: "adaptive-compact:recovery", provider, model: modelId, usage });
-    return summary;
-  }
-  async resolve(ctx, messages, event) {
-    const state = this.runtime.get();
-    if (!allowsNativeRecovery(state)) return;
-    const target = verifiedTarget(ctx);
-    if (!target) return;
-    const entries = event?.branchEntries ?? ctx.sessionManager.getBranch();
-    const checkpoint = latestCheckpoint(entries);
-    if (!checkpoint || event && !verifiedPreparation(event, messages, checkpoint)) return;
-    const projected = projectSessionCheckpointContext(messages, entries, checkpoint);
-    if (!projected) return;
-    const { checkpointId } = checkpoint.details;
-    const token = checkpointMarker(checkpointId);
-    const markers = projected.filter(
-      (m) => m.role === "user" && Array.isArray(m.content) && m.content.length === 1 && m.content[0].type === "text" && m.content[0].text === token
-    );
-    if (markers.length !== 1) return;
-    const signal = AbortSignal.any([
-      this.owner.controller.signal,
-      this.controller.signal,
-      ...ctx.signal ? [ctx.signal] : [],
-      ...event ? [event.signal] : []
-    ]);
-    const branch = captureCompactionBranch(entries);
-    const identity = () => JSON.stringify([
-      ctx.sessionManager.getSessionId(),
-      ctx.model,
-      ctx.thinkingLevel,
-      this.runtime.get().settings,
-      ctx.getSystemPrompt(),
-      this.pi.getActiveTools(),
-      activeTools(this.pi)
-    ]);
-    const initial = identity();
-    const current = () => !signal.aborted && allowsNativeRecovery(this.runtime.get()) && verifiedTarget(ctx) === target && identity() === initial && branch(ctx.sessionManager.getBranch());
-    if (!current()) return;
-    const timeout = state.settings.requestTimeoutMs;
-    let summary = savedPlaintextCheckpoint(ctx.sessionManager.getBranch(), checkpoint);
-    if (summary !== void 0) {
-      if (!safeText(checkpoint, summary)) return;
-    } else {
-      if (event?.reason === "manual") {
-        this.failed = void 0;
-        this.owner.nativeLossOffered = false;
-      } else if (this.owner.nativeLossOffered) return;
-      const key = createHash4("sha256").update(JSON.stringify([checkpoint.entry, ctx.model, state.settings])).digest("hex");
-      if (this.failed?.key === key) {
-        if (!this.failed.outage?.sameIssuer()) return;
-        summary = this.failed.outage;
-      } else {
-        this.pending ??= {
-          key,
-          result: withTimeout(signal, timeout, (timed) => this.recover(ctx, checkpoint, markers[0], timed, current)).then(
-            (result) => {
-              if (typeof result !== "string") this.failed = { key, outage: result };
-              return result;
-            },
-            (error) => {
-              if (current()) this.failed = { key };
-              throw error;
-            }
-          ).finally(() => {
-            this.pending = void 0;
-          })
-        };
-        if (this.pending.key !== key) return;
-        summary = await waitForCompaction(this.pending.result, signal);
-      }
-    }
-    if (!current()) return;
-    return { summary, projected, checkpoint, current, signal, timeout, target };
-  }
-  async context(ctx, messages) {
-    const result = await this.resolve(ctx, messages).catch(() => void 0);
-    if (!result || typeof result.summary !== "string" || !result.current()) return;
-    this.owner.nativeCache = { key: cacheKey(ctx, result.checkpoint, result.summary), target: result.target };
-    return { messages: plaintextCheckpointMessages(result.projected, result.checkpoint, result.summary) };
-  }
-  async compact(ctx, event) {
-    const cancel = { cancel: true };
-    const canNotify = () => ctx.hasUI && !event.signal.aborted && !this.controller.signal.aborted && !this.owner.controller.signal.aborted;
-    if (this.compacting) return cancel;
-    this.compacting = true;
-    try {
-      const messages = buildSessionContext3(event.branchEntries).messages;
-      const result = await this.resolve(ctx, messages, event);
-      if (!result) {
-        if (canNotify())
-          ctx.ui.notify(
-            "Compaction cancelled. Check recovery settings and the selected model, switch back to the issuer, or use /tree before the checkpoint.",
-            "warning"
-          );
-        return cancel;
-      }
-      const { signal, current, summary, timeout } = result;
-      if (!current()) return cancel;
-      if (typeof summary !== "string") {
-        if (!summary.sameIssuer() || this.owner.nativeLossOffered || !ctx.hasUI || ctx.mode !== "tui") return cancel;
-        const noRecovery = () => !savedPlaintextCheckpoint(ctx.sessionManager.getBranch(), result.checkpoint);
-        if (!noRecovery()) return cancel;
-        if (event.reason !== "manual") this.owner.nativeLossOffered = true;
-        const accept = "Compact visible messages only";
-        const choice = await waitForCompaction(
-          ctx.ui.select(
-            "Checkpoint issuer unavailable. If you compact only visible messages, older history will not return automatically.",
-            ["Cancel and keep the checkpoint", accept],
-            { signal, blockedKind: "permission" }
-          ),
-          signal
-        );
-        return choice === accept && current() && summary.sameIssuer() && noRecovery() ? void 0 : cancel;
-      }
-      const compaction = await withTimeout(
-        signal,
-        timeout,
-        (timed) => nativeSummary(ctx, event, summary, timed, () => !timed.aborted && current(), this.pi)
-      );
-      return current() ? { compaction } : cancel;
-    } catch {
-      if (canNotify())
-        ctx.ui.notify(
-          "Native handoff failed or exceeded the context budget. Checkpoint preserved; switch back to the issuer or use /tree before the checkpoint.",
-          "warning"
-        );
-      return cancel;
-    } finally {
-      if (event.reason === "manual") this.failed = void 0;
-      this.compacting = false;
-    }
-  }
-};
 
 // src/native-soft.ts
 import {
-  contentText as contentText3,
-  getCurrentSystemMessage as getCurrentSystemMessage2,
+  contentText as contentText2,
+  getCurrentSystemMessage,
   normalizeContext as normalizeContext2,
-  PI_ATTRIBUTION as PI_ATTRIBUTION2,
+  PI_ATTRIBUTION,
   retryAssistantCall,
   uuidv7
 } from "@earendil-works/pi-ai";
 import {
   DEFAULT_COMPACTION_SETTINGS as DEFAULT_COMPACTION_SETTINGS2,
-  estimateTokens as estimateTokens2,
-  SettingsManager as SettingsManager2,
+  estimateTokens,
+  SettingsManager,
   shouldCompact as shouldCompact2,
-  VERSION as VERSION2
+  VERSION
 } from "@earendil-works/pi-coding-agent";
 var SOFT_PASS_TYPE = "adaptive-compact:soft-pass-v1";
 var SOFT_REASONING_PREFIX = "[Compressed reasoning summary]\n";
 var MIDDLE_CHUNK_USER_PREFIX = "[Earlier conversation chunk compressed]";
 var MIDDLE_CHUNK_SUMMARY_PREFIX = "[Compressed earlier conversation chunk]\n";
-var REQUEST_OVERHEAD_BYTES2 = 4096;
+var REQUEST_OVERHEAD_BYTES = 4096;
 var CONTEXT_CLAMP_RESERVE_TOKENS = 4096;
 var SUMMARY_RESERVED_OUTPUT_TOKENS = 2048;
 var MAX_BLOCKS_PER_REQUEST = 8;
@@ -1808,7 +1434,7 @@ function truncateForSummary(text, maxChars) {
   return `${text.slice(0, maxChars)}
 [... ${text.length - maxChars} more characters truncated]`;
 }
-function requestSize2(messages) {
+function requestSize(messages) {
   let imageBytes = 0;
   let imageTokens = 0;
   const visible = messages.map((message) => {
@@ -1817,7 +1443,7 @@ function requestSize2(messages) {
         for (const block of message.content) {
           if (block.type !== "image") continue;
           imageBytes += Buffer.byteLength(block.data);
-          imageTokens += estimateTokens2({ role: "user", content: [block], timestamp: 0 });
+          imageTokens += estimateTokens({ role: "user", content: [block], timestamp: 0 });
         }
       }
       if (message.role === "toolResult")
@@ -1828,7 +1454,7 @@ function requestSize2(messages) {
   const bytes = Buffer.byteLength(JSON.stringify(visible));
   const tokens = Math.max(
     Math.ceil((bytes - imageBytes) / 3) + imageTokens,
-    messages.reduce((sum, message) => sum + estimateTokens2(message), 0)
+    messages.reduce((sum, message) => sum + estimateTokens(message), 0)
   );
   return { bytes, tokens };
 }
@@ -1901,8 +1527,8 @@ function modelFitsPrompt(model, prompt, systemPrompt = SOFT_SUMMARY_SYSTEM_PROMP
     return false;
   }
   const context = buildSummaryContext(prompt, systemPrompt);
-  const { bytes, tokens } = requestSize2(context.messages);
-  return tokens <= budget.tokens && (budget.maxBytes === void 0 || bytes + REQUEST_OVERHEAD_BYTES2 <= budget.maxBytes);
+  const { bytes, tokens } = requestSize(context.messages);
+  return tokens <= budget.tokens && (budget.maxBytes === void 0 || bytes + REQUEST_OVERHEAD_BYTES <= budget.maxBytes);
 }
 function modelCanSummarizeCandidates(model, candidates) {
   const maxPreviousSummary = "x".repeat(SUMMARY_RESERVED_OUTPUT_TOKENS * 4);
@@ -1962,9 +1588,9 @@ function generatePromptWithRuntime(runtime, prompt, parse, onStep, systemPrompt 
             ...runtime.providerRetrySettings,
             identity: {
               userAgent: "detailed",
-              version: VERSION2,
+              version: VERSION,
               client: "pi-coding-agent",
-              attribution: PI_ATTRIBUTION2
+              attribution: PI_ATTRIBUTION
             },
             timeoutMs: runtime.providerRetrySettings.timeoutMs ?? (runtime.settingsManager.getHttpIdleTimeoutMs() || 2147483647),
             websocketConnectTimeoutMs: runtime.settingsManager.getWebSocketConnectTimeoutMs(),
@@ -1978,7 +1604,7 @@ function generatePromptWithRuntime(runtime, prompt, parse, onStep, systemPrompt 
           return message2;
         };
         const attempt = () => retryAssistantCall(produce, runtime.settingsManager.getRetrySettings(), runtime.signal);
-        const isIncomplete = (message2) => message2.stopReason !== "stop" || message2.content.some((block) => block.type !== "text" && block.type !== "thinking") || !contentText3(message2.content).trim();
+        const isIncomplete = (message2) => message2.stopReason !== "stop" || message2.content.some((block) => block.type !== "text" && block.type !== "thinking") || !contentText2(message2.content).trim();
         let message = await attempt();
         checkCurrent();
         if (message.stopReason === "error") {
@@ -1996,7 +1622,7 @@ function generatePromptWithRuntime(runtime, prompt, parse, onStep, systemPrompt 
         if (isIncomplete(message)) {
           throw new Error("Soft compaction summarizer returned an incomplete summary");
         }
-        const text = contentText3(message.content);
+        const text = contentText2(message.content);
         if (Buffer.byteLength(text) > MAX_COMPACTION_ITEM_BYTES) {
           throw new Error("Soft compaction summary exceeds the size limit");
         }
@@ -2018,7 +1644,7 @@ function createSummaryRuntime(pi, ctx, signal, isCurrent, models, concurrency) {
   const byteLimits = budgets.map((budget) => budget.maxBytes).filter((value) => value !== void 0);
   const safeMaxBytes = byteLimits.length > 0 ? Math.min(...byteLimits) : void 0;
   const rawSettings = pi.getSettings();
-  const settingsManager = SettingsManager2.inMemory({
+  const settingsManager = SettingsManager.inMemory({
     retry: rawSettings.retry,
     httpIdleTimeoutMs: rawSettings.httpIdleTimeoutMs,
     websocketConnectTimeoutMs: rawSettings.websocketConnectTimeoutMs
@@ -2034,8 +1660,8 @@ function createSummaryRuntime(pi, ctx, signal, isCurrent, models, concurrency) {
   };
   const fits = (prompt, systemPrompt = SOFT_SUMMARY_SYSTEM_PROMPT) => {
     const context = buildSummaryContext(prompt, systemPrompt);
-    const { bytes, tokens } = requestSize2(context.messages);
-    return tokens <= safeTokens && (safeMaxBytes === void 0 || bytes + REQUEST_OVERHEAD_BYTES2 <= safeMaxBytes);
+    const { bytes, tokens } = requestSize(context.messages);
+    return tokens <= safeTokens && (safeMaxBytes === void 0 || bytes + REQUEST_OVERHEAD_BYTES <= safeMaxBytes);
   };
   const recordUsage = (model, usage) => {
     if (!hasUsage(usage)) return;
@@ -2306,7 +1932,7 @@ function computeProtectedIds(entries, keepRecentTokens) {
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
     if (entry.sourceEntry.type === "compaction" && index === 0) break;
-    const tokens = entry.messages.reduce((sum, message) => sum + estimateTokens2(message), 0);
+    const tokens = entry.messages.reduce((sum, message) => sum + estimateTokens(message), 0);
     if (tokens === 0) continue;
     protectedIds.add(entry.sourceEntry.id);
     kept += tokens;
@@ -2495,10 +2121,10 @@ function estimateProjectedEntriesTokens(entries, replacements) {
       return { ...message, content };
     });
   });
-  const currentSystem = getCurrentSystemMessage2(messages);
-  let tokens = currentSystem ? estimateTokens2(currentSystem) : 0;
+  const currentSystem = getCurrentSystemMessage(messages);
+  let tokens = currentSystem ? estimateTokens(currentSystem) : 0;
   for (const message of messages) {
-    if (message.role !== "system") tokens += estimateTokens2(message);
+    if (message.role !== "system") tokens += estimateTokens(message);
   }
   return tokens;
 }
@@ -2539,7 +2165,7 @@ function computeLeadingProtectedIds(entries, keepLeadingTokens) {
     const entry = entries[index];
     if (entry.sourceEntry.type === "compaction" && index === 0) continue;
     const tokens = entry.messages.reduce(
-      (sum, message) => message.role === "system" ? sum : sum + estimateTokens2(message),
+      (sum, message) => message.role === "system" ? sum : sum + estimateTokens(message),
       0
     );
     if (tokens === 0) continue;
@@ -2586,7 +2212,7 @@ function collectMiddleChunks(entries, policy, middle, excludedTargets) {
         (entry) => entry.sourceEntry.type === "message" && entry.messages.length === 1 && editableMessageRole(entry.messages[0].role) && !protectedRecent.has(entry.sourceEntry.id) && !protectedLeading.has(entry.sourceEntry.id) && !excludedTargets.has(entry.sourceEntry.id) && !messageContainsImage(entry.messages[0])
       )) {
         const tokens = span.reduce(
-          (sum, entry) => sum + entry.messages.reduce((entrySum, message) => entrySum + estimateTokens2(message), 0),
+          (sum, entry) => sum + entry.messages.reduce((entrySum, message) => entrySum + estimateTokens(message), 0),
           0
         );
         if (tokens >= middle.minChunkTokens) {
@@ -3382,6 +3008,569 @@ async function backgroundNativeSoftCompaction(pi, ctx, settings, contextEntries,
     onProgress
   });
 }
+async function softRepackMiddleCompaction(pi, ctx, settings, policy, contextEntries, projectedTokens, thresholdTokens, signal, isCurrent, onProgress) {
+  const model = ctx.model;
+  if (!model) return void 0;
+  const repackSettings = {
+    ...settings,
+    softCompaction: {
+      ...settings.softCompaction,
+      middleCompaction: { ...settings.softCompaction.middleCompaction, enabled: true }
+    }
+  };
+  const drafts = await runSoftPasses({
+    pi,
+    ctx,
+    model,
+    policy,
+    compress: [],
+    settings: repackSettings,
+    contextEntries,
+    projectedTokens,
+    thresholdTokens,
+    goalTokens: thresholdTokens,
+    passCount: 0,
+    passBudgetUsed: 0,
+    passBudgetLimit: 1,
+    background: false,
+    branch: ctx.sessionManager.getBranch(),
+    pendingTargets: /* @__PURE__ */ new Set(),
+    signal,
+    isCurrent,
+    onProgress
+  });
+  if (!drafts) return void 0;
+  return drafts.filter((draft) => draft.type === "context_edit");
+}
+
+// src/checkpoint-repack.ts
+var REPACK_DETAILS_KIND = "adaptive-compact:repack-v1";
+function compactionReserveTokens(pi, model) {
+  const raw = pi.getSettings();
+  const compaction = raw.compaction;
+  return compaction?.modelOverrides?.[`${model.provider}/${model.id}`]?.reserveTokens ?? compaction?.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS3.reserveTokens;
+}
+function previousLocalCut(branch, checkpointIndex) {
+  for (let index = checkpointIndex - 1; index >= 0; index--) {
+    const entry = branch[index];
+    if (entry.type !== "compaction") continue;
+    const details = entry.details;
+    if (details?.kind === CHECKPOINT_KIND) continue;
+    if (entry.firstKeptEntryId && branch.some((candidate) => candidate.id === entry.firstKeptEntryId)) return entry;
+  }
+  return void 0;
+}
+function estimateFullContext(pi, ctx, messages, requestSystemMessages) {
+  let tokens = 0;
+  if (requestSystemMessages) {
+    for (const message of requestSystemMessages) tokens += estimateTokens2(message);
+  } else {
+    const prompt = ctx.getSystemPrompt?.();
+    if (prompt) tokens += estimateTokens2({ role: "system", content: prompt, timestamp: 0 });
+  }
+  const rawPi = pi;
+  const active = new Set(rawPi.getActiveTools?.() ?? []);
+  const tools = (rawPi.getAllTools?.() ?? []).filter((tool) => typeof tool.name === "string" && active.has(tool.name));
+  if (tools.length > 0) {
+    tokens += estimateTokens2({
+      role: "system",
+      content: JSON.stringify(tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }))),
+      timestamp: 0
+    });
+  }
+  for (const message of messages) tokens += estimateTokens2(message);
+  return tokens;
+}
+async function repackRemoteCheckpoint(pi, ctx, settings, signal, isCurrent, onProgress, requestSystemMessages) {
+  if (!settings.checkpointRepack.enabled) return void 0;
+  const model = ctx.model;
+  if (!model) return void 0;
+  const branch = ctx.sessionManager.getBranch();
+  const checkpoint = latestCheckpoint(branch);
+  if (!checkpoint) return void 0;
+  const checkpointIndex = branch.findIndex((entry) => entry.id === checkpoint.entry.id);
+  if (checkpointIndex < 0) return void 0;
+  const priorLocal = previousLocalCut(branch, checkpointIndex);
+  const hasContextBefore = branch.slice(0, checkpointIndex).some((entry) => entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary");
+  if (!hasContextBefore) return void 0;
+  const firstKeptEntryId = priorLocal?.type === "compaction" ? priorLocal.firstKeptEntryId : branch[0]?.id;
+  if (!firstKeptEntryId) return void 0;
+  const summary = priorLocal?.type === "compaction" && priorLocal.summary.trim() ? `${priorLocal.summary}
+
+Remote compaction checkpoint ${checkpoint.details.checkpointId} was repacked into local history.` : `Remote compaction checkpoint ${checkpoint.details.checkpointId} was repacked into local history.`;
+  const previewId = "__adaptive_compact_repack_preview__";
+  const previewBoundary = {
+    type: "compaction",
+    id: previewId,
+    parentId: branch.at(-1)?.id ?? null,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    summary,
+    firstKeptEntryId,
+    tokensBefore: 0,
+    details: { kind: REPACK_DETAILS_KIND }
+  };
+  const previewEntries = [...branch, previewBoundary];
+  const projection = buildSessionProjection2(previewEntries, previewId);
+  const rawTokens = estimateFullContext(pi, ctx, projection.messages, requestSystemMessages);
+  const rawEntries = projection.entries.filter((entry) => entry.sourceEntry.id !== previewId);
+  const contextWindow = ctx.getContextUsage()?.contextWindow ?? model.contextWindow;
+  const reserveTokens = compactionReserveTokens(pi, model);
+  if (!Number.isSafeInteger(contextWindow) || contextWindow <= 0 || !Number.isSafeInteger(reserveTokens) || reserveTokens < 0)
+    return void 0;
+  const thresholdTokens = contextWindow - reserveTokens;
+  if (thresholdTokens <= 0) return void 0;
+  let edits = [];
+  if (rawTokens > thresholdTokens) {
+    const policy = {
+      compress: [],
+      summarizer: settings.checkpointRepack.model ?? "self",
+      minCompressiblePercent: settings.softCompaction.minCompressiblePercent,
+      minSavingPercent: settings.softCompaction.minSavingPercent,
+      minBlockTokens: settings.softCompaction.minBlockTokens,
+      minFreePercent: settings.softCompaction.minFreePercent,
+      maxPasses: 1,
+      keepRecentTokens: settings.softCompaction.keepRecentTokens,
+      concurrency: settings.softCompaction.concurrency,
+      background: settings.softCompaction.background
+    };
+    edits = await softRepackMiddleCompaction(
+      pi,
+      ctx,
+      settings,
+      policy,
+      rawEntries,
+      rawTokens,
+      thresholdTokens,
+      signal,
+      isCurrent,
+      onProgress
+    ) ?? [];
+  }
+  let parentId = branch.at(-1)?.id ?? null;
+  const syntheticEdits = edits.map((edit, index) => {
+    const id = `__adaptive_compact_repack_edit_${index}__`;
+    const entry = {
+      type: "context_edit",
+      id,
+      parentId,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      targetId: edit.targetId,
+      replacement: edit.replacement
+    };
+    parentId = id;
+    return entry;
+  });
+  const finalBoundary = { ...previewBoundary, id: "__adaptive_compact_repack_final__", parentId };
+  const finalProjection = buildSessionProjection2(
+    [...branch, ...syntheticEdits, finalBoundary],
+    finalBoundary.id
+  );
+  const finalTokens = estimateFullContext(pi, ctx, finalProjection.messages, requestSystemMessages);
+  if (finalTokens > thresholdTokens) return void 0;
+  return {
+    edits,
+    summary,
+    firstKeptEntryId,
+    tokensBefore: rawTokens,
+    details: {
+      kind: REPACK_DETAILS_KIND,
+      checkpointId: checkpoint.details.checkpointId,
+      sourceCompactionId: checkpoint.entry.id,
+      rawTokens
+    },
+    rawTokens,
+    usedMiddleCompaction: edits.length > 0
+  };
+}
+function mergedRepackMessages(systemMessages, projected) {
+  return [
+    ...systemMessages.filter((message) => message.role === "system"),
+    ...projected.filter((message) => message.role !== "system")
+  ];
+}
+
+// src/native-handoff.ts
+import { createHash as createHash4 } from "node:crypto";
+import { isDeepStrictEqual as isDeepStrictEqual2 } from "node:util";
+import {
+  buildSessionContext as buildSessionContext3
+} from "@earendil-works/pi-coding-agent";
+
+// src/native-summary.ts
+import {
+  contentText as contentText3,
+  getCurrentSystemMessage as getCurrentSystemMessage2,
+  getSystemMessageText as getSystemMessageText2,
+  getToolStateChanges,
+  PI_ATTRIBUTION as PI_ATTRIBUTION2
+} from "@earendil-works/pi-ai";
+import {
+  buildSessionProjection as buildSessionProjection3,
+  compact,
+  convertToLlm as convertToLlm3,
+  estimateTokens as estimateTokens3,
+  SettingsManager as SettingsManager2,
+  VERSION as VERSION2
+} from "@earendil-works/pi-coding-agent";
+var CONTEXT_HEADROOM_TOKENS = 4096;
+var REQUEST_OVERHEAD_BYTES2 = 4096;
+function requestSize2(messages) {
+  let imageBytes = 0;
+  let imageTokens = 0;
+  const visible = messages.map((message) => {
+    if (message.role === "toolResult" || message.role === "user") {
+      if (Array.isArray(message.content)) {
+        for (const block of message.content) {
+          if (block.type !== "image") continue;
+          imageBytes += Buffer.byteLength(block.data);
+          imageTokens += estimateTokens3({ role: "user", content: [block], timestamp: 0 });
+        }
+      }
+      if (message.role === "toolResult")
+        return { ...message, details: void 0, nestedCalls: void 0, usage: void 0 };
+    }
+    return message;
+  });
+  const bytes = Buffer.byteLength(JSON.stringify(visible));
+  const tokens = Math.max(
+    Math.ceil((bytes - imageBytes) / 3) + imageTokens,
+    messages.reduce((sum, message) => sum + estimateTokens3(message), 0)
+  );
+  return { bytes, tokens };
+}
+async function nativeSummary(ctx, event, recovered, signal, isCurrent, pi) {
+  const checkCurrent = () => {
+    signal.throwIfAborted();
+    if (!isCurrent()) throw new Error("Native compaction ownership changed");
+  };
+  checkCurrent();
+  const { model } = ctx;
+  if (!model || !recovered.trim()) throw new Error("Missing native model or recovered summary");
+  const { previousSummary: _, ...preparation } = event.preparation;
+  const prefixOnly = preparation.isSplitTurn && preparation.turnPrefixMessages.length > 0 && !preparation.messagesToSummarize.length;
+  const { reserveTokens } = preparation.settings;
+  const window = ctx.getContextUsage()?.contextWindow ?? model.contextWindow;
+  const maxBytes = model.inputLimits?.maxRequestBytes;
+  if (![model.contextWindow, window, model.maxTokens].every((n) => Number.isSafeInteger(n) && n > 0) || !Number.isSafeInteger(reserveTokens) || reserveTokens < 0 || maxBytes !== void 0 && (!Number.isSafeInteger(maxBytes) || maxBytes <= 0))
+    throw new Error("Unknown native context budget");
+  const budget = Math.min(model.contextWindow, window) - reserveTokens - CONTEXT_HEADROOM_TOKENS;
+  const checkSize = (messages) => {
+    const { bytes, tokens } = requestSize2(messages);
+    if (!(tokens <= budget) || maxBytes !== void 0 && bytes + REQUEST_OVERHEAD_BYTES2 > maxBytes)
+      throw new Error("Native compaction exceeds the target context budget");
+  };
+  const { branchEntries } = event;
+  const kept = projectedKeptMessages(branchEntries, branchEntries.at(-1)?.id ?? null, preparation.firstKeptEntryId);
+  const saved = getCurrentSystemMessage2(buildSessionProjection3(branchEntries).messages);
+  const prompt = ctx.getSystemPrompt();
+  const changes = getToolStateChanges(saved?.toolsAdded ?? [], activeTools(pi));
+  const checkSummary = (summary2) => {
+    if (Buffer.byteLength(summary2) > MAX_COMPACTION_ITEM_BYTES)
+      throw new Error("Native summary exceeds the size limit");
+    checkSize(
+      convertToLlm3([
+        ...saved ? [saved] : [],
+        {
+          role: "system",
+          content: saved && getSystemMessageText2(saved) === prompt ? "" : prompt,
+          ...changes,
+          timestamp: 0
+        },
+        { role: "compactionSummary", summary: summary2, tokensBefore: preparation.tokensBefore, timestamp: 0 },
+        ...kept
+      ])
+    );
+  };
+  checkSummary(recovered);
+  const { retry, httpIdleTimeoutMs, websocketConnectTimeoutMs } = pi.getSettings();
+  const settings = SettingsManager2.inMemory({ retry, httpIdleTimeoutMs, websocketConnectTimeoutMs });
+  const provider = settings.getProviderRetrySettings();
+  const stream = async (target, context, options) => {
+    checkCurrent();
+    checkSize(context.messages);
+    const response = ctx.modelRegistry.streamSimple(target, context, {
+      ...options,
+      ...provider,
+      identity: { userAgent: "detailed", version: VERSION2, client: "pi-coding-agent", attribution: PI_ATTRIBUTION2 },
+      timeoutMs: provider.timeoutMs ?? (settings.getHttpIdleTimeoutMs() || 2147483647),
+      websocketConnectTimeoutMs: settings.getWebSocketConnectTimeoutMs(),
+      transformHeaders(headers) {
+        checkCurrent();
+        return headers;
+      }
+    });
+    const message = await response.result();
+    checkCurrent();
+    if (message.stopReason !== "error" && (message.stopReason !== "stop" || message.content.some((block) => block.type !== "text" && block.type !== "thinking") || !contentText3(message.content).trim()))
+      throw new Error("Native compaction returned an incomplete summary");
+    return response;
+  };
+  const result = await waitForCompaction(
+    compact(
+      prefixOnly ? { ...preparation, previousSummary: recovered } : preparation,
+      model,
+      void 0,
+      void 0,
+      event.customInstructions,
+      signal,
+      ctx.thinkingLevel,
+      stream,
+      void 0,
+      settings.getRetrySettings()
+    ),
+    signal
+  );
+  checkCurrent();
+  const prefix = `${recovered}
+
+`;
+  const summary = prefixOnly ? result.summary : prefix + result.summary;
+  if (!summary.startsWith(prefix)) throw new Error("Native compaction dropped the previous summary");
+  checkSummary(summary);
+  return { ...result, summary };
+}
+
+// src/native-handoff.ts
+function safeText(checkpoint, summary) {
+  return !summary.includes(checkpointMarker(checkpoint.details.checkpointId)) && !checkpoint.details.replacementHistory.some(
+    ({ encrypted_content }) => typeof encrypted_content === "string" && encrypted_content && summary.includes(encrypted_content)
+  );
+}
+function verifiedTarget(ctx) {
+  const model = ctx.model;
+  if (!model?.api || model.api === "pi-virtual" || !model.id || !model.provider || !model.baseUrl || !Number.isSafeInteger(model.contextWindow) || model.contextWindow <= 0 || !Number.isSafeInteger(model.maxTokens) || model.maxTokens <= 0)
+    return;
+  const registered = ctx.modelRegistry.find(model.provider, model.id);
+  const provider = ctx.modelRegistry.getProvider(model.provider);
+  if (registered?.provider === model.provider && registered.id === model.id && registered.api === model.api && registered.baseUrl === model.baseUrl && provider?.id === model.provider && typeof provider.streamSimple === "function" && typeof ctx.modelRegistry.streamSimple === "function")
+    return provider;
+}
+function cacheKey(ctx, checkpoint, summary) {
+  return createHash4("sha256").update(
+    JSON.stringify([
+      ctx.sessionManager.getSessionId(),
+      ctx.model,
+      checkpoint.entry.id,
+      checkpoint.details.checkpointId,
+      summary
+    ])
+  ).digest("hex");
+}
+function stopNativeCacheWarm(ctx, owner, authorized) {
+  const entries = ctx.sessionManager.getBranch();
+  const checkpoint = latestCheckpoint(entries);
+  if (!checkpoint) return false;
+  const summary = savedPlaintextCheckpoint(entries, checkpoint);
+  if (!summary) return !!owner?.nativeCache;
+  return !authorized || !owner?.nativeCache || owner.controller.signal.aborted || owner.nativeCache.target !== verifiedTarget(ctx) || owner.nativeCache.key !== cacheKey(ctx, checkpoint, summary);
+}
+function verifiedPreparation(event, messages, checkpoint) {
+  const { branchEntries, preparation } = event;
+  const hasPrefix = preparation.turnPrefixMessages.length > 0;
+  const kept = projectedKeptMessages(branchEntries, branchEntries.at(-1)?.id ?? null, preparation.firstKeptEntryId);
+  return preparation.previousSummary === checkpoint.entry.summary && preparation.firstKeptEntryId !== checkpoint.entry.id && Number.isSafeInteger(preparation.settings.reserveTokens) && preparation.settings.reserveTokens >= 0 && preparation.isSplitTurn === hasPrefix && preparation.messagesToSummarize.length + preparation.turnPrefixMessages.length > 0 && isDeepStrictEqual2(
+    [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages, ...kept],
+    messages.filter((m) => m.role !== "compactionSummary" && m.role !== "system")
+  );
+}
+async function withTimeout(signal, ms, work) {
+  const deadline = new AbortController();
+  const combined = AbortSignal.any([signal, deadline.signal]);
+  const timer = setTimeout(() => deadline.abort(), ms);
+  try {
+    return await waitForCompaction(work(combined), combined);
+  } finally {
+    clearTimeout(timer);
+    deadline.abort();
+  }
+}
+var NativeHandoff = class {
+  constructor(pi, runtime, owner, fetch) {
+    this.pi = pi;
+    this.runtime = runtime;
+    this.owner = owner;
+    this.fetch = fetch;
+  }
+  pi;
+  runtime;
+  owner;
+  fetch;
+  controller = new AbortController();
+  pending;
+  failed;
+  compacting = false;
+  cancel() {
+    this.controller.abort();
+  }
+  async recover(ctx, checkpoint, marker, signal, current) {
+    const { settings } = this.runtime.get();
+    const { provider, modelId, checkpointId } = checkpoint.details;
+    const issuer = ctx.modelRegistry.getProvider(provider);
+    const issuerModel = ctx.modelRegistry.find(provider, modelId);
+    if (!issuer || issuer.id !== provider || issuerModel?.provider !== provider || issuerModel.id !== modelId || !issuerModel.baseUrl || !Number.isSafeInteger(issuerModel.maxTokens) || issuerModel.maxTokens <= 0)
+      throw new Error("Unverified checkpoint issuer");
+    const issuerIdentity = JSON.stringify(issuerModel);
+    const sameIssuer = () => issuer === ctx.modelRegistry.getProvider(provider) && issuerIdentity === JSON.stringify(ctx.modelRegistry.find(provider, modelId));
+    const owned = () => !signal.aborted && current() && sameIssuer();
+    const request = await checkpointIssuerRequest(
+      ctx,
+      checkpoint,
+      [marker],
+      settings,
+      signal,
+      owned,
+      this.fetch,
+      "native-handoff"
+    );
+    if (!owned()) throw new Error("Checkpoint ownership changed");
+    const entryId = checkpoint.entry.id;
+    let result;
+    try {
+      result = await summarizeCheckpoint(request, {
+        maxTokens: Math.min(request.model.maxTokens, settings.replacementTokenBudget)
+      });
+    } catch (error) {
+      if (!(error instanceof CheckpointUnavailableError) || !owned()) throw error;
+      return { sameIssuer };
+    }
+    const { summary, usage } = result;
+    const secrets = Object.values({ ...request.headers, ...request.env });
+    if (!owned() || !safeText(checkpoint, summary) || request.apiKey && summary.includes(request.apiKey) || secrets.some((value) => typeof value === "string" && value.length >= 8 && summary.includes(value)))
+      throw new Error("Unsafe checkpoint recovery");
+    this.pi.appendEntry(PLAINTEXT_CHECKPOINT_TYPE, { entryId, checkpointId, summary });
+    this.pi.appendUsage?.({ kind: "adaptive-compact:recovery", provider, model: modelId, usage });
+    return summary;
+  }
+  async resolve(ctx, messages, event) {
+    const state = this.runtime.get();
+    if (!allowsNativeRecovery(state)) return;
+    const target = verifiedTarget(ctx);
+    if (!target) return;
+    const entries = event?.branchEntries ?? ctx.sessionManager.getBranch();
+    const checkpoint = latestCheckpoint(entries);
+    if (!checkpoint || event && !verifiedPreparation(event, messages, checkpoint)) return;
+    const projected = projectSessionCheckpointContext(messages, entries, checkpoint);
+    if (!projected) return;
+    const { checkpointId } = checkpoint.details;
+    const token = checkpointMarker(checkpointId);
+    const markers = projected.filter(
+      (m) => m.role === "user" && Array.isArray(m.content) && m.content.length === 1 && m.content[0].type === "text" && m.content[0].text === token
+    );
+    if (markers.length !== 1) return;
+    const signal = AbortSignal.any([
+      this.owner.controller.signal,
+      this.controller.signal,
+      ...ctx.signal ? [ctx.signal] : [],
+      ...event ? [event.signal] : []
+    ]);
+    const branch = captureCompactionBranch(entries);
+    const identity = () => JSON.stringify([
+      ctx.sessionManager.getSessionId(),
+      ctx.model,
+      ctx.thinkingLevel,
+      this.runtime.get().settings,
+      ctx.getSystemPrompt(),
+      this.pi.getActiveTools(),
+      activeTools(this.pi)
+    ]);
+    const initial = identity();
+    const current = () => !signal.aborted && allowsNativeRecovery(this.runtime.get()) && verifiedTarget(ctx) === target && identity() === initial && branch(ctx.sessionManager.getBranch());
+    if (!current()) return;
+    const timeout = state.settings.requestTimeoutMs;
+    let summary = savedPlaintextCheckpoint(ctx.sessionManager.getBranch(), checkpoint);
+    if (summary !== void 0) {
+      if (!safeText(checkpoint, summary)) return;
+    } else {
+      if (event?.reason === "manual") {
+        this.failed = void 0;
+        this.owner.nativeLossOffered = false;
+      } else if (this.owner.nativeLossOffered) return;
+      const key = createHash4("sha256").update(JSON.stringify([checkpoint.entry, ctx.model, state.settings])).digest("hex");
+      if (this.failed?.key === key) {
+        if (!this.failed.outage?.sameIssuer()) return;
+        summary = this.failed.outage;
+      } else {
+        this.pending ??= {
+          key,
+          result: withTimeout(signal, timeout, (timed) => this.recover(ctx, checkpoint, markers[0], timed, current)).then(
+            (result) => {
+              if (typeof result !== "string") this.failed = { key, outage: result };
+              return result;
+            },
+            (error) => {
+              if (current()) this.failed = { key };
+              throw error;
+            }
+          ).finally(() => {
+            this.pending = void 0;
+          })
+        };
+        if (this.pending.key !== key) return;
+        summary = await waitForCompaction(this.pending.result, signal);
+      }
+    }
+    if (!current()) return;
+    return { summary, projected, checkpoint, current, signal, timeout, target };
+  }
+  async context(ctx, messages) {
+    const result = await this.resolve(ctx, messages).catch(() => void 0);
+    if (!result || typeof result.summary !== "string" || !result.current()) return;
+    this.owner.nativeCache = { key: cacheKey(ctx, result.checkpoint, result.summary), target: result.target };
+    return { messages: plaintextCheckpointMessages(result.projected, result.checkpoint, result.summary) };
+  }
+  async compact(ctx, event) {
+    const cancel = { cancel: true };
+    const canNotify = () => ctx.hasUI && !event.signal.aborted && !this.controller.signal.aborted && !this.owner.controller.signal.aborted;
+    if (this.compacting) return cancel;
+    this.compacting = true;
+    try {
+      const messages = buildSessionContext3(event.branchEntries).messages;
+      const result = await this.resolve(ctx, messages, event);
+      if (!result) {
+        if (canNotify())
+          ctx.ui.notify(
+            "Compaction cancelled. Check recovery settings and the selected model, switch back to the issuer, or use /tree before the checkpoint.",
+            "warning"
+          );
+        return cancel;
+      }
+      const { signal, current, summary, timeout } = result;
+      if (!current()) return cancel;
+      if (typeof summary !== "string") {
+        if (!summary.sameIssuer() || this.owner.nativeLossOffered || !ctx.hasUI || ctx.mode !== "tui") return cancel;
+        const noRecovery = () => !savedPlaintextCheckpoint(ctx.sessionManager.getBranch(), result.checkpoint);
+        if (!noRecovery()) return cancel;
+        if (event.reason !== "manual") this.owner.nativeLossOffered = true;
+        const accept = "Compact visible messages only";
+        const choice = await waitForCompaction(
+          ctx.ui.select(
+            "Checkpoint issuer unavailable. If you compact only visible messages, older history will not return automatically.",
+            ["Cancel and keep the checkpoint", accept],
+            { signal, blockedKind: "permission" }
+          ),
+          signal
+        );
+        return choice === accept && current() && summary.sameIssuer() && noRecovery() ? void 0 : cancel;
+      }
+      const compaction = await withTimeout(
+        signal,
+        timeout,
+        (timed) => nativeSummary(ctx, event, summary, timed, () => !timed.aborted && current(), this.pi)
+      );
+      return current() ? { compaction } : cancel;
+    } catch {
+      if (canNotify())
+        ctx.ui.notify(
+          "Native handoff failed or exceeded the context budget. Checkpoint preserved; switch back to the issuer or use /tree before the checkpoint.",
+          "warning"
+        );
+      return cancel;
+    } finally {
+      if (event.reason === "manual") this.failed = void 0;
+      this.compacting = false;
+    }
+  }
+};
 
 // src/native-staged.ts
 import {
@@ -3396,9 +3585,9 @@ import {
   uuidv7 as uuidv72
 } from "@earendil-works/pi-ai";
 import {
-  buildSessionProjection as buildSessionProjection3,
+  buildSessionProjection as buildSessionProjection4,
   convertToLlm as convertToLlm4,
-  estimateTokens as estimateTokens3,
+  estimateTokens as estimateTokens4,
   serializeConversation,
   SettingsManager as SettingsManager3,
   VERSION as VERSION3
@@ -3521,7 +3710,7 @@ function requestSize3(messages) {
         for (const block of message.content) {
           if (block.type !== "image") continue;
           imageBytes += Buffer.byteLength(block.data);
-          imageTokens += estimateTokens3({ role: "user", content: [block], timestamp: 0 });
+          imageTokens += estimateTokens4({ role: "user", content: [block], timestamp: 0 });
         }
       }
       if (message.role === "toolResult")
@@ -3532,7 +3721,7 @@ function requestSize3(messages) {
   const bytes = Buffer.byteLength(JSON.stringify(visible));
   const tokens = Math.max(
     Math.ceil((bytes - imageBytes) / 3) + imageTokens,
-    messages.reduce((sum, message) => sum + estimateTokens3(message), 0)
+    messages.reduce((sum, message) => sum + estimateTokens4(message), 0)
   );
   return { bytes, tokens };
 }
@@ -3882,7 +4071,7 @@ function mergeStoredFileOps(entries, fileOps) {
 function checkCompactedBudget(env, pi, event, summary) {
   const { branchEntries, preparation } = event;
   const kept = projectedKeptMessages(branchEntries, branchEntries.at(-1)?.id ?? null, preparation.firstKeptEntryId);
-  const saved = getCurrentSystemMessage3(buildSessionProjection3(branchEntries).messages);
+  const saved = getCurrentSystemMessage3(buildSessionProjection4(branchEntries).messages);
   const prompt = env.ctx.getSystemPrompt();
   const changes = getToolStateChanges2(saved?.toolsAdded ?? [], activeTools(pi));
   const projected = convertToLlm4([
@@ -4236,8 +4425,8 @@ function createAdaptiveCompactExtension(options = {}) {
       const override = compaction?.modelOverrides?.[`${model.provider}/${model.id}`];
       return {
         enabled: compaction?.enabled !== false,
-        reserveTokens: override?.reserveTokens ?? compaction?.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS3.reserveTokens,
-        keepRecentTokens: override?.keepRecentTokens ?? compaction?.keepRecentTokens ?? DEFAULT_COMPACTION_SETTINGS3.keepRecentTokens
+        reserveTokens: override?.reserveTokens ?? compaction?.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS4.reserveTokens,
+        keepRecentTokens: override?.keepRecentTokens ?? compaction?.keepRecentTokens ?? DEFAULT_COMPACTION_SETTINGS4.keepRecentTokens
       };
     };
     const softBackgroundSnapshotValid = (job, owner, ctx, settings) => {
@@ -4634,7 +4823,7 @@ function createAdaptiveCompactExtension(options = {}) {
         if (args.trim()) throw new Error("Usage: /adaptive-compact");
         const owner = ownerFor(ctx);
         const controller = owner.controller;
-        const { showAdaptiveCompactMenu } = await import("./chunks/settings-menu-6OHM5CSE.ts");
+        const { showAdaptiveCompactMenu } = await import("./chunks/settings-menu-TAHFLVJC.ts");
         if (owners.get(ctx.sessionManager) !== owner || controller.signal.aborted) return;
         await showAdaptiveCompactMenu(settingsRuntime, ctx, {
           signal: controller.signal,
@@ -4923,6 +5112,141 @@ function createAdaptiveCompactExtension(options = {}) {
         }
       }
       if (!settings.enabled) return void 0;
+      const repackCheckpoint = activeCheckpoint(ctx);
+      if (repackCheckpoint && settings.checkpointRepack.enabled && !isCheckpointCompatible(repackCheckpoint.details, ctx.model, settings) && !ctx.signal?.aborted && typeof ctx.sessionManager.buildSessionProjection === "function") {
+        const repackSession = ctx.sessionManager;
+        const repackBranch = repackSession.getBranch();
+        const repackProjection = repackSession.buildSessionProjection().messages;
+        let firstNonSystem = event.messages.findIndex((message) => message.role !== "system");
+        if (firstNonSystem < 0) firstNonSystem = event.messages.length;
+        const requestSystemMessages = event.messages.slice(0, firstNonSystem);
+        const hasLateSystem = event.messages.slice(firstNonSystem).some((message) => message.role === "system");
+        const incomingNonSystem = event.messages.filter((message) => message.role !== "system");
+        const projectionNonSystem = repackProjection.filter((message) => message.role !== "system");
+        if (!hasLateSystem && isDeepStrictEqual3(incomingNonSystem, projectionNonSystem)) {
+          const repackOwner = ownerFor(ctx);
+          if (!repackOwner.controller.signal.aborted) {
+            cancelOperation(ctx);
+            const operation2 = new AbortController();
+            repackOwner.operation = operation2;
+            const signal2 = AbortSignal.any([
+              repackOwner.controller.signal,
+              operation2.signal,
+              ...ctx.signal ? [ctx.signal] : []
+            ]);
+            const model2 = ctx.model;
+            const branchPrefix = JSON.stringify(repackBranch);
+            const branchLength = repackBranch.length;
+            const systemPrompt2 = ctx.getSystemPrompt();
+            const settingsSnapshot = JSON.stringify(settings);
+            const branchUnchangedExceptUsage = () => {
+              const current = ctx.sessionManager.getBranch();
+              if (current.length < branchLength) return false;
+              if (JSON.stringify(current.slice(0, branchLength)) !== branchPrefix) return false;
+              return current.slice(branchLength).every((entry) => entry.type === "usage");
+            };
+            const stillCurrent2 = () => !signal2.aborted && owners.get(ctx.sessionManager) === repackOwner && repackOwner.operation === operation2 && repackOwner.sessionId === ctx.sessionManager.getSessionId() && ctx.model === model2 && JSON.stringify(settingsRuntime.get().settings) === settingsSnapshot && ctx.getSystemPrompt() === systemPrompt2 && branchUnchangedExceptUsage();
+            const ownsRepackStatus = () => owners.get(ctx.sessionManager) === repackOwner && repackOwner.operation === operation2;
+            let cancelled = false;
+            try {
+              ctx.ui.setStatus(STATUS_KEY, "Repacking remote compaction\u2026");
+              const result = await waitForCompaction(
+                repackRemoteCheckpoint(pi, ctx, settings, signal2, stillCurrent2, (step, total) => {
+                  if (ownsRepackStatus() && !signal2.aborted) {
+                    ctx.ui.setStatus(
+                      STATUS_KEY,
+                      step === 0 ? "Repacking remote compaction\u2026" : total !== void 0 && total > 0 ? `Repacking remote compaction ${step}/${total}\u2026` : `Repacking remote compaction ${step}\u2026`
+                    );
+                  }
+                }, requestSystemMessages),
+                signal2
+              );
+              if (result) {
+                if (!stillCurrent2()) {
+                  cancelled = true;
+                  return void 0;
+                }
+                const manager = ctx.sessionManager;
+                const commitBranch = ctx.sessionManager.getBranch();
+                const previousLeafId = commitBranch.at(-1)?.id ?? null;
+                const sessionFile = manager.getSessionFile?.();
+                let originalSessionBytes;
+                if (sessionFile) {
+                  if (typeof manager.setSessionFile !== "function") {
+                    throw new Error("The active session manager cannot safely roll back persisted repack writes");
+                  }
+                  originalSessionBytes = readFileSync(sessionFile);
+                }
+                if (typeof manager.appendContextEdit !== "function" || typeof manager.appendCompaction !== "function" || !sessionFile && previousLeafId !== null && typeof manager.branch !== "function" || !sessionFile && previousLeafId === null && typeof manager.resetLeaf !== "function") {
+                  throw new Error("The active session manager cannot safely store repacked context");
+                }
+                const targetIds = new Set(repackBranch.map((entry) => entry.id));
+                for (const edit of result.edits) {
+                  if (!targetIds.has(edit.targetId)) throw new Error("Repack target is not on the active branch");
+                  if (edit.replacement !== null && typeof edit.replacement !== "object") {
+                    throw new Error("Repack edit replacement is invalid");
+                  }
+                }
+                let attemptedWrite = false;
+                try {
+                  for (const edit of result.edits) {
+                    attemptedWrite = true;
+                    manager.appendContextEdit(edit.targetId, edit.replacement);
+                  }
+                  attemptedWrite = true;
+                  manager.appendCompaction(
+                    result.summary,
+                    result.firstKeptEntryId,
+                    result.tokensBefore,
+                    result.details,
+                    true
+                  );
+                } catch (error) {
+                  if (attemptedWrite) {
+                    try {
+                      if (sessionFile && originalSessionBytes) {
+                        writeFileSync(sessionFile, originalSessionBytes);
+                        manager.setSessionFile?.(sessionFile);
+                      } else if (previousLeafId === null) {
+                        manager.resetLeaf?.();
+                      } else {
+                        manager.branch?.(previousLeafId);
+                      }
+                    } catch {
+                    }
+                  }
+                  throw error;
+                }
+                const modelLabel = settings.checkpointRepack.model ?? "selected model";
+                if (ctx.hasUI) {
+                  ctx.ui.notify(
+                    `Remote compaction checkpoint repacked locally using ${typeof modelLabel === "string" ? "the selected model" : `${modelLabel.provider}/${modelLabel.model}`}${result.usedMiddleCompaction ? " (middle soft compaction)" : ""}.`,
+                    "info"
+                  );
+                }
+                const projection = ctx.sessionManager.buildSessionProjection();
+                return { messages: mergedRepackMessages(requestSystemMessages, projection.messages) };
+              }
+            } catch (error) {
+              if (stillCurrent2() && ctx.hasUI) {
+                ctx.ui.notify(
+                  `Checkpoint repack failed; trying normal checkpoint recovery. ${terminalText(error instanceof Error ? error.message : String(error))}`,
+                  "warning"
+                );
+              }
+              if (!stillCurrent2()) cancelled = true;
+            } finally {
+              const owned = owners.get(ctx.sessionManager) === repackOwner && repackOwner.operation === operation2;
+              if (owned) {
+                repackOwner.operation = void 0;
+                if (!repackOwner.controller.signal.aborted) ctx.ui.setStatus(STATUS_KEY, void 0);
+              }
+              operation2.abort();
+            }
+            if (cancelled) return void 0;
+          }
+        }
+      }
       const route = resolveCompactionRoute(ctx.model, settings);
       if (route.kind === "native") {
         if (state?.turnModel && state.turnModel !== ctx.model) return;
@@ -5070,11 +5394,12 @@ function createAdaptiveCompactExtension(options = {}) {
       providerWarnings.add(key);
       if (ctx.hasUI) {
         const native = resolveCompactionRoute(event.model, settings).kind === "native";
-        const guidance = allowsNativeRecovery(settingsRuntime.get()) ? "On a verified native model, the next request or compaction uses a plaintext summary. Recovery may call the issuer and store the summary in the session." : "Only recent messages are available. To compact, explicitly select Summarize in /adaptive-compact, switch back to the issuer, or use /tree before the checkpoint.";
-        ctx.ui.notify(
-          native ? guidance : "The active Responses checkpoint cannot replay directly on this provider/API. For a compatible API/profile, the next request transfers it through its issuing provider as a plaintext summary; otherwise only the fallback marker and recent messages remain available.",
-          "warning"
-        );
+        const repack = settings.checkpointRepack;
+        const repackModel = repack.model;
+        const repackLabel = !repackModel || repackModel === "self" ? "the selected model (candidate chunk excerpts from all eligible restored chunks may be sent to the selected model's provider)" : `${repackModel.provider}/${repackModel.model} (candidate chunk excerpts from all eligible restored chunks may be sent to that provider)`;
+        const guidance = repack.enabled && native ? `The active Responses checkpoint cannot replay directly on this model. The next request will attempt to repack the hidden local history into a local compaction boundary using ${repackLabel}.` : allowsNativeRecovery(settingsRuntime.get()) ? "On a verified native model, the next request or compaction uses a plaintext summary. Recovery may call the issuer and store the summary in the session." : "Only recent messages are available. To compact, explicitly select Summarize in /adaptive-compact, switch back to the issuer, or use /tree before the checkpoint.";
+        const remoteGuidance = repack.enabled && !native ? `The active Responses checkpoint cannot replay directly on this provider/API. The next request will attempt local repack using ${repackLabel} instead of issuer transfer.` : "The active Responses checkpoint cannot replay directly on this provider/API. For a compatible API/profile, the next request transfers it through its issuing provider as a plaintext summary; otherwise only the fallback marker and recent messages remain available.";
+        ctx.ui.notify(native ? guidance : remoteGuidance, "warning");
       }
     });
     pi.on("session_shutdown", async (_event, ctx) => {

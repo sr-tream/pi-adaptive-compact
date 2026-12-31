@@ -105,6 +105,10 @@ A stream can contain several checkpoints even if the terminal response contains 
 
 Automatic continuation cannot detect task completion or guarantee that the model follows the handoff. An extra request can duplicate work if Pi already has a retry or queued input. Tie continuation to the original user run and a committed automatic Context Management checkpoint. See [ADR 0036](https://github.com/narumiruna/pi-extensions/blob/main/docs/adr/0036-pi-codex-compact-committed-continuation.md).
 
+## Checkpoint repack
+
+`checkpointRepack` is an optional local escape hatch for an incompatible remote checkpoint. On the first request after the switch, `context_with_system` verifies that the incoming non-system messages still match the session projection, estimates the restored local history (including system prompt and active tool declarations), and may run one middle-only soft pass through the configured repack model. It writes `context_edit` entries followed by a standard local compaction entry, then returns the reprojected messages. The remote checkpoint boundary is replaced; this runs independently of `checkpointRecovery`. Incoming request transformations, concurrent branch changes, failed reductions, or partial writes abort the repack and fall back to the normal recovery path; partial edits are rolled back on the active branch when possible.
+
 ## Ownership and cancellation
 
 - **[Request ownership](../src/compaction-ownership.ts):** A new branch entry is not enough to detect a change in input. Bookkeeping may leave the input unchanged, while an edit with no new message can change earlier context.

@@ -394,3 +394,26 @@ test("soft compaction defaults and model policies validate strictly", () => {
     assert.equal(normalizeAdaptiveCompactSettings({ softCompaction }), undefined);
   }
 });
+
+test("checkpoint repack settings validate model and defaults", () => {
+  assert.deepEqual(normalizeAdaptiveCompactSettings({})?.checkpointRepack, { enabled: false });
+  assert.deepEqual(
+    normalizeAdaptiveCompactSettings({
+      checkpointRepack: {
+        enabled: true,
+        model: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      },
+    })?.checkpointRepack,
+    { enabled: true, model: { provider: "opencode-go", model: "deepseek-v4.1-flash" } },
+  );
+  for (const checkpointRepack of [
+    null,
+    [],
+    { unknown: true },
+    { enabled: "yes" },
+    { enabled: true, model: null },
+    { enabled: true, model: "other" },
+  ]) {
+    assert.equal(normalizeAdaptiveCompactSettings({ checkpointRepack }), undefined);
+  }
+});
