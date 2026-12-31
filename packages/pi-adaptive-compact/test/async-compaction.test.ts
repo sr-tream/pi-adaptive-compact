@@ -967,3 +967,22 @@ for (const policy of ["cancel", "summarize"] as const) {
     assert.doesNotMatch(JSON.stringify(f.notifications), /previous|first/);
   });
 }
+
+
+test("async dispatch tolerates a transient system-prompt settle but adoption still verifies it", async () => {
+  const f = fixture();
+  f.turn();
+  f.getSystemPrompt.mockReturnValue("settled prompt");
+  await f.started;
+  f.release(completed("background"));
+  await f.billed;
+  await setImmediate();
+  f.getSystemPrompt.mockReturnValue("prompt");
+  const result = await f.compact();
+  assert.equal(decision(result), "ready");
+  assert.equal(
+    parseCheckpointDetails(result?.compaction?.details)?.replacementHistory.at(-1)?.encrypted_content,
+    "background",
+  );
+  assert.equal(f.fetch.mock.calls.length, 1);
+});

@@ -53,6 +53,7 @@ interface Job {
   length: number;
   prefix: string;
   identity: string;
+  stableIdentity: string;
   provider: Provider;
   head?: string;
   ready?: boolean;
@@ -193,13 +194,12 @@ export class AsyncCompaction {
     }
   }
 
-  private identity(ctx: ExtensionContext): string {
+  private stableIdentity(ctx: ExtensionContext): string {
     return digest([
       this.runtime.get().settings,
       this.pi.getSettings().compaction,
       ctx.model,
       ctx.thinkingLevel,
-      ctx.getSystemPrompt(),
       this.pi.getActiveTools(),
       activeTools(this.pi),
       this.owner.forcePrompt === true,
@@ -207,14 +207,24 @@ export class AsyncCompaction {
     ]);
   }
 
-  private valid(job: Job, ctx: ExtensionContext, entries: SessionEntry[]): boolean {
+  private identity(ctx: ExtensionContext): string {
+    return digest([this.stableIdentity(ctx), ctx.getSystemPrompt()]);
+  }
+
+  private valid(
+    job: Job,
+    ctx: ExtensionContext,
+    entries: SessionEntry[],
+    checkIdentity = true,
+  ): boolean {
     return (
       !job.controller.signal.aborted &&
       !this.owner.controller.signal.aborted &&
       ctx.sessionManager.getSessionId() === this.owner.sessionId &&
       !!ctx.model &&
       ctx.modelRegistry.getProvider(ctx.model.provider) === job.provider &&
-      this.identity(ctx) === job.identity &&
+      this.stableIdentity(ctx) === job.stableIdentity &&
+      (!checkIdentity || this.identity(ctx) === job.identity) &&
       (!this.owner.projectedHead?.layout || this.owner.projectedHead.text === job.head) &&
       matchesPrefix(job, entries)
     );
@@ -267,6 +277,7 @@ export class AsyncCompaction {
     const tail = branch.filter((entry) => entry.type === "message").slice(-ids.length);
     if (ids.some((id, i) => tail[i]?.id !== id) || event.toolResultEntryIds.length !== event.toolResults.length) return;
     const identity = this.identity(ctx);
+    const stableIdentity = this.stableIdentity(ctx);
     const generation = digest([identity, branch.findLast((e) => e.type === "compaction")?.id]);
     const retained = (snapshot: Snapshot) =>
       snapshot.generation === generation && branch[snapshot.length - 1]?.id === snapshot.snapshotLeafId;
@@ -301,7 +312,8 @@ export class AsyncCompaction {
     };
     const systemPrompt = ctx.getSystemPrompt();
     const thinkingLevel = ctx.thinkingLevel;
-    const stillCurrent = () => !signal.aborted && this.valid(job, ctx, ctx.sessionManager.getBranch());
+    const stillCurrent = () =>
+      !signal.aborted && this.valid(job, ctx, ctx.sessionManager.getBranch(), false);
     let accounted = false;
     const onUsage = (usage: Usage) => {
       if (
@@ -356,6 +368,7 @@ export class AsyncCompaction {
       controller,
       snapshotLeafId,
       identity,
+      stableIdentity,
       prefix: digest(entries),
       length: entries.length,
       provider,

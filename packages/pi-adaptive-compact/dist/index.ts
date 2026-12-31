@@ -894,21 +894,23 @@ var AsyncCompaction = class {
       this.miss = "foreground_tree";
     }
   }
-  identity(ctx) {
+  stableIdentity(ctx) {
     return digest([
       this.runtime.get().settings,
       this.pi.getSettings().compaction,
       ctx.model,
       ctx.thinkingLevel,
-      ctx.getSystemPrompt(),
       this.pi.getActiveTools(),
       activeTools(this.pi),
       this.owner.forcePrompt === true,
       this.owner.compressedImageModel
     ]);
   }
-  valid(job, ctx, entries) {
-    return !job.controller.signal.aborted && !this.owner.controller.signal.aborted && ctx.sessionManager.getSessionId() === this.owner.sessionId && !!ctx.model && ctx.modelRegistry.getProvider(ctx.model.provider) === job.provider && this.identity(ctx) === job.identity && (!this.owner.projectedHead?.layout || this.owner.projectedHead.text === job.head) && matchesPrefix(job, entries);
+  identity(ctx) {
+    return digest([this.stableIdentity(ctx), ctx.getSystemPrompt()]);
+  }
+  valid(job, ctx, entries, checkIdentity = true) {
+    return !job.controller.signal.aborted && !this.owner.controller.signal.aborted && ctx.sessionManager.getSessionId() === this.owner.sessionId && !!ctx.model && ctx.modelRegistry.getProvider(ctx.model.provider) === job.provider && this.stableIdentity(ctx) === job.stableIdentity && (!checkIdentity || this.identity(ctx) === job.identity) && (!this.owner.projectedHead?.layout || this.owner.projectedHead.text === job.head) && matchesPrefix(job, entries);
   }
   start(event, ctx) {
     const { pi, owner } = this;
@@ -933,6 +935,7 @@ var AsyncCompaction = class {
     const tail = branch.filter((entry) => entry.type === "message").slice(-ids.length);
     if (ids.some((id, i) => tail[i]?.id !== id) || event.toolResultEntryIds.length !== event.toolResults.length) return;
     const identity = this.identity(ctx);
+    const stableIdentity = this.stableIdentity(ctx);
     const generation = digest([identity, branch.findLast((e) => e.type === "compaction")?.id]);
     const retained = (snapshot2) => snapshot2.generation === generation && branch[snapshot2.length - 1]?.id === snapshot2.snapshotLeafId;
     if (this.attempted && retained(this.attempted)) return;
@@ -966,7 +969,7 @@ var AsyncCompaction = class {
     };
     const systemPrompt = ctx.getSystemPrompt();
     const thinkingLevel = ctx.thinkingLevel;
-    const stillCurrent = () => !signal.aborted && this.valid(job, ctx, ctx.sessionManager.getBranch());
+    const stillCurrent = () => !signal.aborted && this.valid(job, ctx, ctx.sessionManager.getBranch(), false);
     let accounted = false;
     const onUsage = (usage) => {
       if (!usage || !(usage.totalTokens || usage.input || usage.output || usage.cacheRead || usage.cacheWrite || usage.cost?.total) || accounted || owner.controller.signal.aborted || ctx.sessionManager.getSessionId() !== owner.sessionId)
@@ -1008,6 +1011,7 @@ var AsyncCompaction = class {
       controller,
       snapshotLeafId,
       identity,
+      stableIdentity,
       prefix: digest(entries),
       length: entries.length,
       provider,
@@ -3497,11 +3501,29 @@ Remote compaction checkpoint ${checkpoint.details.checkpointId} was repacked int
     usedMiddleCompaction: edits.length > 0
   };
 }
-function mergedRepackMessages(systemMessages, projected) {
-  return [
-    ...systemMessages.filter((message) => message.role === "system"),
-    ...projected.filter((message) => message.role !== "system")
-  ];
+function mergedRepackMessages(requestMessages, projected) {
+  const systemsByGap = /* @__PURE__ */ new Map();
+  let nonSystemBefore = 0;
+  for (const message of requestMessages) {
+    if (message.role === "system") {
+      const list = systemsByGap.get(nonSystemBefore) ?? [];
+      list.push(message);
+      systemsByGap.set(nonSystemBefore, list);
+    } else {
+      nonSystemBefore += 1;
+    }
+  }
+  const projectedNonSystem = projected.filter((message) => message.role !== "system");
+  const merged = [];
+  for (let index = 0; index <= projectedNonSystem.length; index++) {
+    const systems = systemsByGap.get(index);
+    if (systems) merged.push(...systems);
+    if (index < projectedNonSystem.length) merged.push(projectedNonSystem[index]);
+  }
+  for (const [gap, systems] of systemsByGap) {
+    if (gap > projectedNonSystem.length) merged.push(...systems);
+  }
+  return merged;
 }
 
 // src/native-handoff.ts
@@ -5432,13 +5454,10 @@ function createAdaptiveCompactExtension(options = {}) {
         const repackSession = ctx.sessionManager;
         const repackBranch = repackSession.getBranch();
         const repackProjection = repackSession.buildSessionProjection().messages;
-        let firstNonSystem = event.messages.findIndex((message) => message.role !== "system");
-        if (firstNonSystem < 0) firstNonSystem = event.messages.length;
-        const requestSystemMessages = event.messages.slice(0, firstNonSystem);
-        const hasLateSystem = event.messages.slice(firstNonSystem).some((message) => message.role === "system");
+        const requestSystemMessages = event.messages.filter((message) => message.role === "system");
         const incomingNonSystem = event.messages.filter((message) => message.role !== "system");
         const projectionNonSystem = repackProjection.filter((message) => message.role !== "system");
-        if (!hasLateSystem && isDeepStrictEqual3(incomingNonSystem, projectionNonSystem)) {
+        if (isDeepStrictEqual3(incomingNonSystem, projectionNonSystem)) {
           const repackOwner = ownerFor(ctx);
           if (!repackOwner.controller.signal.aborted) {
             cancelOperation(ctx);
@@ -5463,14 +5482,23 @@ function createAdaptiveCompactExtension(options = {}) {
             const stillCurrent2 = () => !signal2.aborted && owners.get(ctx.sessionManager) === repackOwner && repackOwner.operation === operation2 && repackOwner.sessionId === ctx.sessionManager.getSessionId() && ctx.model === model2 && JSON.stringify(settingsRuntime.get().settings) === settingsSnapshot && ctx.getSystemPrompt() === systemPrompt2 && branchUnchangedExceptUsage();
             const ownsRepackStatus = () => owners.get(ctx.sessionManager) === repackOwner && repackOwner.operation === operation2;
             let cancelled = false;
+            const configuredRepackModel = settings.checkpointRepack.model;
+            const selectedRepackModel = ctx.model;
+            const repackModelLabel = !configuredRepackModel || configuredRepackModel === "self" ? selectedRepackModel ? `${selectedRepackModel.provider}/${selectedRepackModel.id}` : "selected model" : `${configuredRepackModel.provider}/${configuredRepackModel.model}`;
             try {
-              ctx.ui.setStatus(STATUS_KEY, "Repacking remote compaction\u2026");
+              ctx.ui.setStatus(STATUS_KEY, `Repacking remote compaction via ${repackModelLabel}\u2026`);
+              if (ctx.hasUI) {
+                ctx.ui.notify(
+                  `Repacking remote compaction checkpoint locally via ${repackModelLabel}\u2026`,
+                  "info"
+                );
+              }
               const result = await waitForCompaction(
                 repackRemoteCheckpoint(pi, ctx, settings, signal2, stillCurrent2, (step, total) => {
                   if (ownsRepackStatus() && !signal2.aborted) {
                     ctx.ui.setStatus(
                       STATUS_KEY,
-                      step === 0 ? "Repacking remote compaction\u2026" : total !== void 0 && total > 0 ? `Repacking remote compaction ${step}/${total}\u2026` : `Repacking remote compaction ${step}\u2026`
+                      step === 0 ? `Repacking remote compaction via ${repackModelLabel}\u2026` : total !== void 0 && total > 0 ? `Repacking remote compaction ${step}/${total} via ${repackModelLabel}\u2026` : `Repacking remote compaction ${step} via ${repackModelLabel}\u2026`
                     );
                   }
                 }, requestSystemMessages),
@@ -5532,15 +5560,14 @@ function createAdaptiveCompactExtension(options = {}) {
                   }
                   throw error;
                 }
-                const modelLabel = settings.checkpointRepack.model ?? "selected model";
                 if (ctx.hasUI) {
                   ctx.ui.notify(
-                    `Remote compaction checkpoint repacked locally using ${typeof modelLabel === "string" ? "the selected model" : `${modelLabel.provider}/${modelLabel.model}`}${result.usedMiddleCompaction ? " (middle soft compaction)" : ""}.`,
+                    `Remote compaction checkpoint repacked locally via ${repackModelLabel}${result.usedMiddleCompaction ? " (middle soft compaction)" : ""}.`,
                     "info"
                   );
                 }
                 const projection = ctx.sessionManager.buildSessionProjection();
-                return { messages: mergedRepackMessages(requestSystemMessages, projection.messages) };
+                return { messages: mergedRepackMessages(event.messages, projection.messages) };
               }
             } catch (error) {
               if (stillCurrent2() && ctx.hasUI) {

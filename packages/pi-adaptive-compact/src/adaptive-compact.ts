@@ -1347,15 +1347,10 @@ export function createAdaptiveCompactExtension(
         };
         const repackBranch = repackSession.getBranch();
         const repackProjection = repackSession.buildSessionProjection().messages;
-        let firstNonSystem = event.messages.findIndex((message) => message.role !== "system");
-        if (firstNonSystem < 0) firstNonSystem = event.messages.length;
-        const requestSystemMessages = event.messages.slice(0, firstNonSystem);
-        const hasLateSystem = event.messages
-          .slice(firstNonSystem)
-          .some((message) => message.role === "system");
+        const requestSystemMessages = event.messages.filter((message) => message.role === "system");
         const incomingNonSystem = event.messages.filter((message) => message.role !== "system");
         const projectionNonSystem = repackProjection.filter((message) => message.role !== "system");
-        if (!hasLateSystem && isDeepStrictEqual(incomingNonSystem, projectionNonSystem)) {
+        if (isDeepStrictEqual(incomingNonSystem, projectionNonSystem)) {
         const repackOwner = ownerFor(ctx);
         if (!repackOwner.controller.signal.aborted) {
           cancelOperation(ctx);
@@ -1389,18 +1384,32 @@ export function createAdaptiveCompactExtension(
           const ownsRepackStatus = () =>
             owners.get(ctx.sessionManager) === repackOwner && repackOwner.operation === operation;
           let cancelled = false;
+          const configuredRepackModel = settings.checkpointRepack.model;
+          const selectedRepackModel = ctx.model;
+          const repackModelLabel =
+            !configuredRepackModel || configuredRepackModel === "self"
+              ? selectedRepackModel
+                ? `${selectedRepackModel.provider}/${selectedRepackModel.id}`
+                : "selected model"
+              : `${configuredRepackModel.provider}/${configuredRepackModel.model}`;
           try {
-            ctx.ui.setStatus(STATUS_KEY, "Repacking remote compaction…");
+            ctx.ui.setStatus(STATUS_KEY, `Repacking remote compaction via ${repackModelLabel}…`);
+            if (ctx.hasUI) {
+              ctx.ui.notify(
+                `Repacking remote compaction checkpoint locally via ${repackModelLabel}…`,
+                "info",
+              );
+            }
             const result = await waitForCompaction(
               repackRemoteCheckpoint(pi, ctx, settings, signal, stillCurrent, (step, total) => {
                 if (ownsRepackStatus() && !signal.aborted) {
                   ctx.ui.setStatus(
                     STATUS_KEY,
                     step === 0
-                      ? "Repacking remote compaction…"
+                      ? `Repacking remote compaction via ${repackModelLabel}…`
                       : total !== undefined && total > 0
-                        ? `Repacking remote compaction ${step}/${total}…`
-                        : `Repacking remote compaction ${step}…`,
+                        ? `Repacking remote compaction ${step}/${total} via ${repackModelLabel}…`
+                        : `Repacking remote compaction ${step} via ${repackModelLabel}…`,
                   );
                 }
               }, requestSystemMessages),
@@ -1481,15 +1490,14 @@ export function createAdaptiveCompactExtension(
                 }
                 throw error;
               }
-              const modelLabel = settings.checkpointRepack.model ?? "selected model";
               if (ctx.hasUI) {
                 ctx.ui.notify(
-                  `Remote compaction checkpoint repacked locally using ${typeof modelLabel === "string" ? "the selected model" : `${modelLabel.provider}/${modelLabel.model}`}${result.usedMiddleCompaction ? " (middle soft compaction)" : ""}.`,
+                  `Remote compaction checkpoint repacked locally via ${repackModelLabel}${result.usedMiddleCompaction ? " (middle soft compaction)" : ""}.`,
                   "info",
                 );
               }
               const projection = ctx.sessionManager.buildSessionProjection();
-              return { messages: mergedRepackMessages(requestSystemMessages, projection.messages) };
+              return { messages: mergedRepackMessages(event.messages, projection.messages) };
             }
           } catch (error) {
             if (stillCurrent() && ctx.hasUI) {

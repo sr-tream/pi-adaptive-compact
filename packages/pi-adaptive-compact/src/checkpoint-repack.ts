@@ -207,11 +207,29 @@ export async function repackRemoteCheckpoint(
 }
 
 export function mergedRepackMessages(
-  systemMessages: readonly AgentMessage[],
+  requestMessages: readonly AgentMessage[],
   projected: readonly AgentMessage[],
 ): AgentMessage[] {
-  return [
-    ...systemMessages.filter((message) => message.role === "system"),
-    ...projected.filter((message) => message.role !== "system"),
-  ];
+  const systemsByGap = new Map<number, AgentMessage[]>();
+  let nonSystemBefore = 0;
+  for (const message of requestMessages) {
+    if (message.role === "system") {
+      const list = systemsByGap.get(nonSystemBefore) ?? [];
+      list.push(message);
+      systemsByGap.set(nonSystemBefore, list);
+    } else {
+      nonSystemBefore += 1;
+    }
+  }
+  const projectedNonSystem = projected.filter((message) => message.role !== "system");
+  const merged: AgentMessage[] = [];
+  for (let index = 0; index <= projectedNonSystem.length; index++) {
+    const systems = systemsByGap.get(index);
+    if (systems) merged.push(...systems);
+    if (index < projectedNonSystem.length) merged.push(projectedNonSystem[index]!);
+  }
+  for (const [gap, systems] of systemsByGap) {
+    if (gap > projectedNonSystem.length) merged.push(...systems);
+  }
+  return merged;
 }
