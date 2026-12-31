@@ -37,6 +37,7 @@ import { basename, dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 var ADAPTIVE_COMPACT_SETTINGS_FILE = "pi-adaptive-compact.json";
 var MAX_SETTINGS_BYTES = 64 * 1024;
+var REASONING_SUMMARY_MODES = /* @__PURE__ */ new Set(["structured", "prose", "drop", "thinking"]);
 var DEFAULT_SOFT_MIDDLE_COMPACTION_SETTINGS = Object.freeze({
   enabled: true,
   keepLeadingTokens: 4e3,
@@ -47,7 +48,8 @@ var DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS = Object.freeze({
   enabled: false,
   startPercent: 50,
   concurrency: 2,
-  maxPasses: 3
+  maxPasses: 3,
+  minBlockTokens: 2048
 });
 var DEFAULT_SOFT_COMPACTION_SETTINGS = Object.freeze({
   minCompressiblePercent: 50,
@@ -57,6 +59,7 @@ var DEFAULT_SOFT_COMPACTION_SETTINGS = Object.freeze({
   maxPasses: 3,
   keepRecentTokens: 2e4,
   concurrency: 4,
+  reasoningSummary: "structured",
   summarizer: "self",
   middleCompaction: DEFAULT_SOFT_MIDDLE_COMPACTION_SETTINGS,
   background: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS,
@@ -104,6 +107,7 @@ var SOFT_COMPACTION_KEYS = /* @__PURE__ */ new Set([
   "maxPasses",
   "keepRecentTokens",
   "concurrency",
+  "reasoningSummary",
   "summarizer",
   "fallbackSummarizer",
   "middleCompaction",
@@ -116,9 +120,10 @@ var SOFT_MIDDLE_KEYS = /* @__PURE__ */ new Set([
   "minChunkTokens",
   "maxSelectionRounds"
 ]);
-var SOFT_BACKGROUND_KEYS = /* @__PURE__ */ new Set(["enabled", "startPercent", "concurrency", "maxPasses"]);
+var SOFT_BACKGROUND_KEYS = /* @__PURE__ */ new Set(["enabled", "startPercent", "concurrency", "maxPasses", "minBlockTokens"]);
 var SOFT_MODEL_KEYS = /* @__PURE__ */ new Set([
   "compress",
+  "reasoningSummary",
   "summarizer",
   "fallbackSummarizer",
   "minCompressiblePercent",
@@ -199,6 +204,10 @@ function normalizeSoftCompactionModelPolicy(value) {
     if (!fallbackSummarizer) return void 0;
     policy.fallbackSummarizer = fallbackSummarizer;
   }
+  if (Object.hasOwn(value, "reasoningSummary")) {
+    if (!REASONING_SUMMARY_MODES.has(value.reasoningSummary)) return void 0;
+    policy.reasoningSummary = value.reasoningSummary;
+  }
   for (const field of [
     "minCompressiblePercent",
     "minSavingPercent",
@@ -247,7 +256,8 @@ function normalizeSoftBackgroundCompactionSettings(value) {
       enabled: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.enabled,
       startPercent: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.startPercent,
       concurrency: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.concurrency,
-      maxPasses: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.maxPasses
+      maxPasses: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.maxPasses,
+      minBlockTokens: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokens
     };
   }
   if (!isRecord(value) || !Object.keys(value).every((key) => SOFT_BACKGROUND_KEYS.has(key))) return void 0;
@@ -256,7 +266,8 @@ function normalizeSoftBackgroundCompactionSettings(value) {
     enabled: typeof value.enabled === "boolean" ? value.enabled : DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.enabled,
     startPercent: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.startPercent,
     concurrency: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.concurrency,
-    maxPasses: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.maxPasses
+    maxPasses: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.maxPasses,
+    minBlockTokens: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokens
   };
   if (Object.hasOwn(value, "startPercent")) {
     const startPercent = value.startPercent;
@@ -275,6 +286,11 @@ function normalizeSoftBackgroundCompactionSettings(value) {
     if (!validInteger(maxPasses, 1, 10)) return void 0;
     settings.maxPasses = maxPasses;
   }
+  if (Object.hasOwn(value, "minBlockTokens")) {
+    const minBlockTokens = value.minBlockTokens;
+    if (!validInteger(minBlockTokens, 0, 1e7)) return void 0;
+    settings.minBlockTokens = minBlockTokens;
+  }
   return settings;
 }
 function normalizeSoftCompactionSettings(value) {
@@ -288,6 +304,7 @@ function normalizeSoftCompactionSettings(value) {
       maxPasses: defaults.maxPasses,
       keepRecentTokens: defaults.keepRecentTokens,
       concurrency: defaults.concurrency,
+      reasoningSummary: defaults.reasoningSummary,
       summarizer: "self",
       middleCompaction: normalizeSoftMiddleCompactionSettings(void 0),
       background: normalizeSoftBackgroundCompactionSettings(void 0),
@@ -312,6 +329,7 @@ function normalizeSoftCompactionSettings(value) {
     maxPasses: defaults.maxPasses,
     keepRecentTokens: defaults.keepRecentTokens,
     concurrency: defaults.concurrency,
+    reasoningSummary: defaults.reasoningSummary,
     summarizer: "self",
     middleCompaction,
     background,
@@ -326,6 +344,10 @@ function normalizeSoftCompactionSettings(value) {
     const fallbackSummarizer = normalizeSoftSummarizer(value.fallbackSummarizer);
     if (!fallbackSummarizer) return void 0;
     settings.fallbackSummarizer = fallbackSummarizer;
+  }
+  if (Object.hasOwn(value, "reasoningSummary")) {
+    if (!REASONING_SUMMARY_MODES.has(value.reasoningSummary)) return void 0;
+    settings.reasoningSummary = value.reasoningSummary;
   }
   for (const field of [
     "minCompressiblePercent",
@@ -441,6 +463,7 @@ function resolveSoftCompactionPolicy(settings, model) {
     maxPasses: policy.maxPasses ?? settings.softCompaction.maxPasses,
     keepRecentTokens: policy.keepRecentTokens ?? settings.softCompaction.keepRecentTokens,
     concurrency: settings.softCompaction.concurrency,
+    reasoningSummary: policy.reasoningSummary ?? settings.softCompaction.reasoningSummary,
     background: settings.softCompaction.background
   };
 }
@@ -559,4 +582,4 @@ export {
   resolveSoftCompactionPolicy,
   createAdaptiveCompactSettingsRuntime
 };
-//# sourceMappingURL=chunk-GUQCKCBX.ts.map
+//# sourceMappingURL=chunk-AUSBAEUX.ts.map

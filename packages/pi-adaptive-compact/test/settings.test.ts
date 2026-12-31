@@ -239,6 +239,7 @@ test("soft compaction defaults and model policies validate strictly", () => {
     maxPasses: 3,
     keepRecentTokens: 20_000,
     concurrency: 4,
+    reasoningSummary: "structured",
     summarizer: "self",
     middleCompaction: {
       enabled: true,
@@ -251,6 +252,7 @@ test("soft compaction defaults and model policies validate strictly", () => {
       startPercent: 50,
       concurrency: 2,
       maxPasses: 3,
+      minBlockTokens: 2048,
     },
     models: {},
   });
@@ -264,6 +266,7 @@ test("soft compaction defaults and model policies validate strictly", () => {
         maxPasses: 2,
         keepRecentTokens: 12000,
         concurrency: 2,
+        reasoningSummary: "thinking",
         summarizer: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
         fallbackSummarizer: { provider: "llama-swap", model: "qwen4-35b-a3b-q4_k_xl" },
         middleCompaction: {
@@ -277,10 +280,12 @@ test("soft compaction defaults and model policies validate strictly", () => {
           startPercent: 60,
           concurrency: 3,
           maxPasses: 5,
+          minBlockTokens: 4096,
         },
         models: {
           "llama-swap/glm-5.3": {
             compress: ["toolResults", "reasoning"],
+            reasoningSummary: "drop",
             summarizer: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
             fallbackSummarizer: { provider: "llama-swap", model: "qwen4-35b-a3b-q4_k_xl" },
             minSavingPercent: 35,
@@ -302,6 +307,7 @@ test("soft compaction defaults and model policies validate strictly", () => {
       maxPasses: 2,
       keepRecentTokens: 12000,
       concurrency: 2,
+      reasoningSummary: "thinking",
       summarizer: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
       fallbackSummarizer: { provider: "llama-swap", model: "qwen4-35b-a3b-q4_k_xl" },
       middleCompaction: {
@@ -315,10 +321,12 @@ test("soft compaction defaults and model policies validate strictly", () => {
         startPercent: 60,
         concurrency: 3,
         maxPasses: 5,
+        minBlockTokens: 4096,
       },
       models: {
         "llama-swap/glm-5.3": {
           compress: ["reasoning", "toolResults"],
+          reasoningSummary: "drop",
           summarizer: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
           fallbackSummarizer: { provider: "llama-swap", model: "qwen4-35b-a3b-q4_k_xl" },
           minSavingPercent: 35,
@@ -378,6 +386,7 @@ test("soft compaction defaults and model policies validate strictly", () => {
     { background: { concurrency: 17 } },
     { background: { maxPasses: 0 } },
     { background: { maxPasses: 11 } },
+    { background: { minBlockTokens: -1 } },
     { models: [] },
     { models: { "bad-key": { compress: ["toolResults"] } } },
     { models: { "provider/": { compress: ["toolResults"] } } },

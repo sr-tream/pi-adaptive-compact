@@ -11,6 +11,9 @@ export const MAX_SETTINGS_BYTES = 64 * 1024;
 export type SoftCompactionPart = "reasoning" | "toolResults";
 export type SoftCompactionSummarizer = "self" | { provider: string; model: string };
 
+export type ReasoningSummaryMode = "structured" | "prose" | "drop" | "thinking";
+const REASONING_SUMMARY_MODES = new Set<ReasoningSummaryMode>(["structured", "prose", "drop", "thinking"]);
+
 export interface CheckpointRepackSettings {
   enabled: boolean;
   model?: SoftCompactionSummarizer;
@@ -18,6 +21,7 @@ export interface CheckpointRepackSettings {
 
 export interface SoftCompactionModelPolicy {
   compress: SoftCompactionPart[];
+  reasoningSummary?: ReasoningSummaryMode;
   summarizer?: SoftCompactionSummarizer;
   fallbackSummarizer?: SoftCompactionSummarizer;
   minCompressiblePercent?: number;
@@ -40,6 +44,7 @@ export interface SoftBackgroundCompactionSettings {
   startPercent: number;
   concurrency: number;
   maxPasses: number;
+  minBlockTokens: number;
 }
 
 export interface SoftCompactionSettings {
@@ -50,6 +55,7 @@ export interface SoftCompactionSettings {
   maxPasses: number;
   keepRecentTokens: number;
   concurrency: number;
+  reasoningSummary: ReasoningSummaryMode;
   summarizer: SoftCompactionSummarizer;
   fallbackSummarizer?: SoftCompactionSummarizer;
   middleCompaction: SoftMiddleCompactionSettings;
@@ -68,6 +74,7 @@ export interface ResolvedSoftCompactionPolicy {
   maxPasses: number;
   keepRecentTokens: number;
   concurrency: number;
+  reasoningSummary: ReasoningSummaryMode;
   background: SoftBackgroundCompactionSettings;
 }
 
@@ -99,6 +106,7 @@ export const DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS: Readonly<SoftBackgroun
   startPercent: 50,
   concurrency: 2,
   maxPasses: 3,
+  minBlockTokens: 2048,
 });
 
 export const DEFAULT_SOFT_COMPACTION_SETTINGS: Readonly<SoftCompactionSettings> = Object.freeze({
@@ -109,6 +117,7 @@ export const DEFAULT_SOFT_COMPACTION_SETTINGS: Readonly<SoftCompactionSettings> 
   maxPasses: 3,
   keepRecentTokens: 20_000,
   concurrency: 4,
+  reasoningSummary: "structured",
   summarizer: "self",
   middleCompaction: DEFAULT_SOFT_MIDDLE_COMPACTION_SETTINGS,
   background: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS,
@@ -160,6 +169,7 @@ const SOFT_COMPACTION_KEYS = new Set([
   "maxPasses",
   "keepRecentTokens",
   "concurrency",
+  "reasoningSummary",
   "summarizer",
   "fallbackSummarizer",
   "middleCompaction",
@@ -172,9 +182,10 @@ const SOFT_MIDDLE_KEYS = new Set([
   "minChunkTokens",
   "maxSelectionRounds",
 ]);
-const SOFT_BACKGROUND_KEYS = new Set(["enabled", "startPercent", "concurrency", "maxPasses"]);
+const SOFT_BACKGROUND_KEYS = new Set(["enabled", "startPercent", "concurrency", "maxPasses", "minBlockTokens"]);
 const SOFT_MODEL_KEYS = new Set([
   "compress",
+  "reasoningSummary",
   "summarizer",
   "fallbackSummarizer",
   "minCompressiblePercent",
@@ -295,6 +306,10 @@ function normalizeSoftCompactionModelPolicy(value: unknown): SoftCompactionModel
     if (!fallbackSummarizer) return undefined;
     policy.fallbackSummarizer = fallbackSummarizer;
   }
+  if (Object.hasOwn(value, "reasoningSummary")) {
+    if (!REASONING_SUMMARY_MODES.has(value.reasoningSummary as ReasoningSummaryMode)) return undefined;
+    policy.reasoningSummary = value.reasoningSummary as ReasoningSummaryMode;
+  }
   for (const field of [
     "minCompressiblePercent",
     "minSavingPercent",
@@ -348,6 +363,7 @@ function normalizeSoftBackgroundCompactionSettings(
       startPercent: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.startPercent,
       concurrency: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.concurrency,
       maxPasses: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.maxPasses,
+      minBlockTokens: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokens,
     };
   }
   if (!isRecord(value) || !Object.keys(value).every((key) => SOFT_BACKGROUND_KEYS.has(key))) return undefined;
@@ -357,6 +373,7 @@ function normalizeSoftBackgroundCompactionSettings(
     startPercent: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.startPercent,
     concurrency: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.concurrency,
     maxPasses: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.maxPasses,
+    minBlockTokens: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokens,
   };
   if (Object.hasOwn(value, "startPercent")) {
     const startPercent = value.startPercent;
@@ -375,6 +392,11 @@ function normalizeSoftBackgroundCompactionSettings(
     if (!validInteger(maxPasses, 1, 10)) return undefined;
     settings.maxPasses = maxPasses;
   }
+  if (Object.hasOwn(value, "minBlockTokens")) {
+    const minBlockTokens = value.minBlockTokens;
+    if (!validInteger(minBlockTokens, 0, 10_000_000)) return undefined;
+    settings.minBlockTokens = minBlockTokens;
+  }
   return settings;
 }
 
@@ -389,6 +411,7 @@ function normalizeSoftCompactionSettings(value: unknown): SoftCompactionSettings
       maxPasses: defaults.maxPasses,
       keepRecentTokens: defaults.keepRecentTokens,
       concurrency: defaults.concurrency,
+      reasoningSummary: defaults.reasoningSummary,
       summarizer: "self",
       middleCompaction: normalizeSoftMiddleCompactionSettings(undefined)!,
       background: normalizeSoftBackgroundCompactionSettings(undefined)!,
@@ -413,6 +436,7 @@ function normalizeSoftCompactionSettings(value: unknown): SoftCompactionSettings
     maxPasses: defaults.maxPasses,
     keepRecentTokens: defaults.keepRecentTokens,
     concurrency: defaults.concurrency,
+    reasoningSummary: defaults.reasoningSummary,
     summarizer: "self",
     middleCompaction,
     background,
@@ -427,6 +451,10 @@ function normalizeSoftCompactionSettings(value: unknown): SoftCompactionSettings
     const fallbackSummarizer = normalizeSoftSummarizer(value.fallbackSummarizer);
     if (!fallbackSummarizer) return undefined;
     settings.fallbackSummarizer = fallbackSummarizer;
+  }
+  if (Object.hasOwn(value, "reasoningSummary")) {
+    if (!REASONING_SUMMARY_MODES.has(value.reasoningSummary as ReasoningSummaryMode)) return undefined;
+    settings.reasoningSummary = value.reasoningSummary as ReasoningSummaryMode;
   }
   for (const field of [
     "minCompressiblePercent",
@@ -594,6 +622,7 @@ export function resolveSoftCompactionPolicy(
     maxPasses: policy.maxPasses ?? settings.softCompaction.maxPasses,
     keepRecentTokens: policy.keepRecentTokens ?? settings.softCompaction.keepRecentTokens,
     concurrency: settings.softCompaction.concurrency,
+    reasoningSummary: policy.reasoningSummary ?? settings.softCompaction.reasoningSummary,
     background: settings.softCompaction.background,
   };
 }

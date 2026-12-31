@@ -66,7 +66,7 @@ The extension reconstructs the latest local history (preserving prior local comp
 
 Soft compaction is opt-in per exact `provider/modelId` key in `softCompaction.models`. It runs before Pi's full native compaction on the automatic threshold and tracks foreground and background passes separately on the active branch.
 
-- **Block compression** replaces eligible `thinking` blocks and/or tool results above `minBlockTokens` with append-only `context_edit` entries. It runs on pass 1 when eligible blocks fill at least `minCompressiblePercent` of projected context, and as a fallback when other strategies do not apply. User messages, assistant text, tool calls, system/tool state, and the recent tail remain intact. Signed/opaque reasoning on APIs such as Anthropic Messages is never rewritten individually.
+- **Block compression** handles reasoning according to `reasoningSummary`. `structured` (default) asks the summarizer for goal, constraints, hypotheses with rejected/chosen branches and evidence, chosen path, and open questions, and stores it in an assistant text block (`[Earlier reasoning summary]`) so the model does not imitate compressed reasoning in its thinking channel. `prose` stores a plain text summary; `drop` removes eligible thinking blocks deterministically without any summarizer call; `thinking` is the legacy opt-in that stores the summary back in the thinking channel and may cause format mimicry. For Claude/Anthropic signed reasoning, individual reasoning blocks are still never rewritten. Block compression also removes deterministic duplicates from tool results: overlapping `read` ranges of the same normalized file path keep identical lines only in the earlier result (the later result gets a marker with line range and earlier result id), and repeated identical tool-call outputs point to the earlier result. Then it replaces eligible `thinking` blocks and/or tool results above `minBlockTokens` with append-only `context_edit` entries. Background passes use `background.minBlockTokens` (default `2048`) instead of the foreground threshold. It runs on pass 1 when eligible blocks fill at least `minCompressiblePercent` of projected context, and as a fallback when other strategies do not apply. User messages, assistant text, tool calls, system/tool state, and the recent tail remain intact. Signed/opaque reasoning on APIs such as Anthropic Messages is never rewritten individually.
 - **Middle compaction** (enabled by default) selects complete user-to-assistant conversation spans outside the protected leading/recent tails and collapses each span into a user marker plus an assistant summary, omitting its middle entries. It can run on pass 1 when block share is below `minCompressiblePercent`, and on later passes. Selection uses model guidance and may skip spans containing images, incomplete tool exchanges, or pending edits; existing middle-compressed spans are not recompressed. Chunks may include previously block-compressed entries (their projected summaries), and middle summarizers receive the full chunk text, including reasoning and complete tool outputs, so external summarizers see that content.
 
 | Setting | Default | Meaning |
@@ -74,6 +74,7 @@ Soft compaction is opt-in per exact `provider/modelId` key in `softCompaction.mo
 | `softCompaction.minCompressiblePercent` | `50` | Minimum percent of projected context in eligible blocks before a soft pass starts. |
 | `softCompaction.minSavingPercent` | `20` | Minimum percentage reduction required for a block or middle-chunk summary to be applied. Set `0` to accept any positive saving. |
 | `softCompaction.minBlockTokens` | `1024` | Skip reasoning/tool-result blocks estimated below this size before any summary request. `0` disables the prefilter. |
+| `softCompaction.reasoningSummary` | `structured` | How compressed reasoning is kept: `structured` (branches/evidence/confidence in an assistant text block), `prose` (plain text summary), `drop` (remove reasoning blocks without calling the summarizer), or `thinking` (legacy opt-in inside `thinking`/`reasoning_content`, with format-mimicry risk). |
 | `softCompaction.minFreePercent` | `30` | Target free context after a soft pass (of the model context window). If a soft pass leaves less and soft-pass budget remains, the next pass runs immediately in the same turn. |
 | `softCompaction.maxPasses` | `3` | Maximum foreground/blocking soft passes per branch since the last full compaction (pass 1 block pass, passes 2..`maxPasses` middle passes). Background passes use `background.maxPasses` and do not consume this budget. After this, the full compaction path runs. |
 | `softCompaction.keepRecentTokens` | `20000` | Most recent projected tokens left untouched; a message that crosses the boundary is kept whole. |
@@ -81,9 +82,10 @@ Soft compaction is opt-in per exact `provider/modelId` key in `softCompaction.mo
 | `softCompaction.summarizer` | `"self"` | Default summary model: `"self"` or `{ "provider": "...", "model": "..." }`. |
 | `softCompaction.fallbackSummarizer` | none | Optional fallback model tried when the primary summarizer fails. |
 | `softCompaction.models` | `{}` | Exact `provider/modelId` policies. Only listed models use soft compaction. |
-| `models[...].compress` | required | Non-empty list of `"reasoning"`, `"toolResults"`. `reasoning` is applied only to same-model `openai-completions` messages with a plain reasoning field signature; other APIs and opaque/signed reasoning keep reasoning intact. |
+| `models[...].compress` | required | Non-empty list of `"reasoning"`, `"toolResults"`. `reasoning` is applied only to same-model `openai-completions` messages with a plain reasoning field signature; other APIs and opaque/signed reasoning keep reasoning intact. Compressed reasoning is stored as an assistant text block, not in the thinking channel, so the model does not imitate summary annotations in later reasoning. |
 | `models[...].summarizer` / `fallbackSummarizer` | inherit | Optional per-model overrides for the global summary models. |
 | `models[...].minCompressiblePercent` / `minSavingPercent` / `minBlockTokens` / `minFreePercent` / `maxPasses` / `keepRecentTokens` | inherit | Optional numeric overrides. |
+| `models[...].reasoningSummary` | inherit | Optional per-model override for `reasoningSummary`. |
 | `softCompaction.middleCompaction.enabled` | `true` | Allow whole middle conversation spans to be selected for summarization. Can run on pass 1 if block share is below `minCompressiblePercent`, and on later passes; it sends full chunk text (including reasoning/tool outputs) to the summarizer and is more lossy than block compression. Set `false` for tool-result-only strategies such as Claude. |
 | `softCompaction.middleCompaction.keepLeadingTokens` | `4000` | Leading tokens kept intact (a message crossing the boundary is kept whole). |
 | `softCompaction.middleCompaction.minChunkTokens` | `1000` | Minimum token size of a complete user-message span to be offered for selection. |
@@ -92,6 +94,7 @@ Soft compaction is opt-in per exact `provider/modelId` key in `softCompaction.mo
 | `softCompaction.background.startPercent` | `50` | Context-window occupancy percentage (1–99) that starts a background soft pass. Must stay below Pi's compaction threshold to be useful. |
 | `softCompaction.background.concurrency` | `2` | Separate parallel request budget for background summaries (1–16). Keep a free slot for the main agent when the summarizer and agent share a provider limit. |
 | `softCompaction.background.maxPasses` | `3` | Maximum background soft passes per branch since the last full compaction; separate from foreground `maxPasses`. |
+| `softCompaction.background.minBlockTokens` | `2048` | Separate minimum block size for background soft passes (0–10,000,000). Background concurrency is lower, so it skips more small blocks than foreground passes. |
 
 Example:
 
@@ -101,6 +104,7 @@ Example:
     "minCompressiblePercent": 50,
     "minSavingPercent": 20,
     "minBlockTokens": 1024,
+    "reasoningSummary": "structured",
     "minFreePercent": 30,
     "maxPasses": 3,
     "keepRecentTokens": 20000,
@@ -116,7 +120,8 @@ Example:
       "enabled": true,
       "startPercent": 50,
       "concurrency": 2,
-      "maxPasses": 3
+      "maxPasses": 3,
+      "minBlockTokens": 2048
     },
     "fallbackSummarizer": { "provider": "llama-swap", "model": "qwen4-35b-a3b-q4_k_xl" },
     "models": {

@@ -1,3 +1,4 @@
+import { resolve as resolvePath } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   type Api,
@@ -35,6 +36,7 @@ import { activeTools } from "./compaction-request.js";
 import { MAX_COMPACTION_ITEM_BYTES } from "./protocol.js";
 import {
   type AdaptiveCompactSettings,
+  type ReasoningSummaryMode,
   type ResolvedSoftCompactionPolicy,
   resolveSoftCompactionPolicy,
   type SoftCompactionSummarizer,
@@ -42,7 +44,14 @@ import {
 } from "./settings.js";
 
 export const SOFT_PASS_TYPE = "adaptive-compact:soft-pass-v1";
-export const SOFT_REASONING_PREFIX = "[Compressed reasoning summary]\n";
+export const SOFT_REASONING_PREFIX = "[Earlier reasoning summary]\n";
+const STRUCTURED_REASONING_FORMAT = `Goal: <one-line goal>
+Constraints: <key constraints or "none">
+Hypotheses:
+- <hypothesis> -> rejected|chosen (evidence: <concrete evidence from the original reasoning; "none" if absent>; confidence: verified|unverified)
+Chosen path: <selected path and why>
+Open questions: <open questions or "none">
+Preserve rejected alternatives and their concrete rejection evidence. Do not invent verification; mark unsupported claims unverified. Do not include XML tags or meta commentary.`;
 export const MIDDLE_CHUNK_USER_PREFIX = "[Earlier conversation chunk compressed]";
 export const MIDDLE_CHUNK_SUMMARY_PREFIX = "[Compressed earlier conversation chunk]\n";
 
@@ -495,24 +504,54 @@ function createSummaryRuntime(
 function parseSummaryBlocks(text: string, expectedIds: readonly string[]): Map<string, string> {
   const expected = new Set(expectedIds);
   const summaries = new Map<string, string>();
-  const regex = /<summary\s+id="([^"]+)"\s*>([\s\S]*?)<\/summary>/g;
-  const remainder = text.replace(regex, (_match, id: string, summary: string) => {
-    if (!expected.has(id)) throw new Error(`Soft compaction summarizer returned an unexpected block ${id}`);
-    if (summaries.has(id)) throw new Error(`Soft compaction summarizer returned duplicate block ${id}`);
-    const value = summary.trim();
-    if (!value) throw new Error(`Soft compaction summarizer returned an empty summary for ${id}`);
-    if (/<\/?summary(?=[\s/>])/i.test(value)) {
-      throw new Error("Soft compaction summarizer returned nested summary tags");
+  const tagRegex = /<\/?summary(?=[\s/>])[^>]*>/gi;
+  let position = 0;
+  let depth = 0;
+  let currentId: string | undefined;
+  let contentStart = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tagRegex.exec(text))) {
+    const tag = match[0];
+    if (depth === 0) {
+      if (text.slice(position, match.index).trim()) {
+        throw new Error("Soft compaction summarizer returned malformed output");
+      }
+      if (/^<\/summary/i.test(tag)) {
+        throw new Error("Soft compaction summarizer returned malformed output");
+      }
+      const idMatch = /^<summary\s+id="([^"]+)"\s*>$/i.exec(tag);
+      if (!idMatch) throw new Error("Soft compaction summarizer returned malformed output");
+      const id = idMatch[1]!;
+      if (!expected.has(id)) throw new Error(`Soft compaction summarizer returned an unexpected block ${id}`);
+      if (summaries.has(id)) throw new Error(`Soft compaction summarizer returned duplicate block ${id}`);
+      currentId = id;
+      contentStart = match.index + tag.length;
+      position = contentStart;
+      depth = 1;
+      continue;
     }
-    if (Buffer.byteLength(value) > MAX_COMPACTION_ITEM_BYTES) {
-      throw new Error("Soft compaction summary exceeds the size limit");
+    if (/^<\/summary\s*>$/i.test(tag)) {
+      depth -= 1;
+      if (depth === 0) {
+        const value = text
+          .slice(contentStart, match.index)
+          .replace(/<\/?summary(?=[\s/>])[^>]*>/gi, "")
+          .trim();
+        if (!value) throw new Error(`Soft compaction summarizer returned an empty summary for ${currentId}`);
+        if (Buffer.byteLength(value) > MAX_COMPACTION_ITEM_BYTES) {
+          throw new Error("Soft compaction summary exceeds the size limit");
+        }
+        summaries.set(currentId!, value);
+        currentId = undefined;
+        position = match.index + tag.length;
+      }
+      continue;
     }
-    summaries.set(id, value);
-    return "";
-  });
-  if (remainder.trim().length > 0) {
-    throw new Error("Soft compaction summarizer returned malformed output");
+    // Nested self-closing tags are stripped as part of the outer summary text.
+    if (!/^<summary[^>]*\/>$/i.test(tag)) depth += 1;
   }
+  if (depth !== 0) throw new Error("Soft compaction summarizer returned malformed output");
+  if (text.slice(position).trim()) throw new Error("Soft compaction summarizer returned malformed output");
   for (const id of expectedIds) {
     if (!summaries.has(id)) throw new Error(`Soft compaction summarizer omitted block ${id}`);
   }
@@ -654,41 +693,102 @@ async function summarizeCandidates(
   flushBatch();
   total = jobs.length;
 
+  const isRecoverableBatchError = (error: unknown): boolean => {
+    if (!(error instanceof Error)) return false;
+    const message = error.message;
+    return (
+      message.includes("omitted block") ||
+      message.includes("malformed output") ||
+      message.includes("unexpected block") ||
+      message.includes("duplicate block") ||
+      message.includes("empty summary") ||
+      message.includes("nested summary tags") ||
+      message.includes("returned an incomplete summary") ||
+      message.includes("summary exceeds the size limit")
+    );
+  };
+  let lastError: unknown;
+  let failureCount = 0;
+  const recordFailure = (error: unknown) => {
+    failureCount += 1;
+    lastError = error;
+  };
+  const checkNotFatal = (error: unknown) => {
+    try {
+      runtime.checkCurrent();
+    } catch (fatal) {
+      throw fatal;
+    }
+    if (isAbortLike(error)) throw error;
+  };
+
   const runJob = async (job: SummaryJob): Promise<Map<string, string>> => {
     runtime.checkCurrent();
     if (job.kind === "batch") {
-      const prompt = buildBatchPrompt(job.candidates.map((candidate) => ({ candidate, text: candidate.text })));
-      if (!runtime.fits(prompt)) {
-        throw new Error("Soft compaction prompt does not fit the summarizer context budget");
-      }
-      const { summaries: batchSummaries } = await runtime.summarize(
-        prompt,
-        job.candidates.map((candidate) => candidate.entryId),
-        beginStep,
-      );
-      const result = new Map<string, string>();
-      for (const candidate of job.candidates) {
-        const summary = batchSummaries.get(candidate.entryId);
-        if (summary) result.set(candidate.entryId, summary);
-      }
-      return result;
+      const summarizeBatch = async (
+        items: SoftCandidate[],
+        alreadyRetried = false,
+      ): Promise<Map<string, string>> => {
+        try {
+          const prompt = buildBatchPrompt(items.map((candidate) => ({ candidate, text: candidate.text })));
+          if (!runtime.fits(prompt)) {
+            throw new Error("Soft compaction prompt does not fit the summarizer context budget");
+          }
+          const { summaries: batchSummaries } = await runtime.summarize(
+            prompt,
+            items.map((candidate) => candidate.entryId),
+            beginStep,
+          );
+          const result = new Map<string, string>();
+          for (const candidate of items) {
+            const summary = batchSummaries.get(candidate.entryId);
+            if (summary) result.set(candidate.entryId, summary);
+          }
+          return result;
+        } catch (error) {
+          checkNotFatal(error);
+          if (isRecoverableBatchError(error) && items.length > 1) {
+            // A model sometimes omits or malforms one block in a multi-block
+            // batch. Split the batch and retry each piece so one bad block does
+            // not discard all successful summaries.
+            total += 1;
+            const middle = Math.ceil(items.length / 2);
+            const left = await summarizeBatch(items.slice(0, middle), alreadyRetried);
+            const right = await summarizeBatch(items.slice(middle), alreadyRetried);
+            return new Map([...left, ...right]);
+          }
+          if (isRecoverableBatchError(error) && items.length === 1 && !alreadyRetried) {
+            total += 1;
+            return summarizeBatch(items, true);
+          }
+          recordFailure(error);
+          return new Map();
+        }
+      };
+      return summarizeBatch(job.candidates);
     }
     const candidate = job.candidate;
     let remaining = candidate.text;
     let previousSummary: string | undefined;
     let guard = 0;
-    while (remaining.length > 0) {
-      runtime.checkCurrent();
-      if (++guard > MAX_OVERSIZED_CHUNKS) {
-        throw new Error("Soft compaction exceeded the oversized block chunk limit");
+    try {
+      while (remaining.length > 0) {
+        runtime.checkCurrent();
+        if (++guard > MAX_OVERSIZED_CHUNKS) {
+          throw new Error("Soft compaction exceeded the oversized block chunk limit");
+        }
+        const split = splitTextForPrompt(candidate, remaining, previousSummary, runtime.fits);
+        if (!split) throw new Error("Soft compaction prompt does not fit the summarizer context budget");
+        if (guard > 1) total += 1;
+        const prompt = buildOversizedPrompt(candidate, split.chunk, previousSummary);
+        const { summaries: part } = await runtime.summarize(prompt, [candidate.entryId], beginStep);
+        previousSummary = part.get(candidate.entryId) ?? "";
+        remaining = split.rest;
       }
-      const split = splitTextForPrompt(candidate, remaining, previousSummary, runtime.fits);
-      if (!split) throw new Error("Soft compaction prompt does not fit the summarizer context budget");
-      if (guard > 1) total += 1;
-      const prompt = buildOversizedPrompt(candidate, split.chunk, previousSummary);
-      const { summaries: part } = await runtime.summarize(prompt, [candidate.entryId], beginStep);
-      previousSummary = part.get(candidate.entryId) ?? "";
-      remaining = split.rest;
+    } catch (error) {
+      checkNotFatal(error);
+      recordFailure(error);
+      return new Map();
     }
     if (!previousSummary) return new Map();
     return new Map([[candidate.entryId, previousSummary]]);
@@ -696,9 +796,9 @@ async function summarizeCandidates(
 
   const concurrency = Math.max(1, Math.min(runtime.concurrency, jobs.length));
   let nextJob = 0;
-  let failure: { error: unknown } | undefined;
+  let fatal: { error: unknown } | undefined;
   const worker = async () => {
-    while (!failure) {
+    while (!fatal) {
       const index = nextJob;
       nextJob += 1;
       if (index >= jobs.length) return;
@@ -707,13 +807,14 @@ async function summarizeCandidates(
         const result = await runJob(job);
         for (const [id, summary] of result) summaries.set(id, summary);
       } catch (error) {
-        failure ??= { error };
+        fatal ??= { error };
         return;
       }
     }
   };
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  if (failure) throw failure.error;
+  if (fatal) throw fatal.error;
+  if (summaries.size === 0 && failureCount > 0) throw lastError;
   return summaries;
 }
 
@@ -786,7 +887,37 @@ function plainReasoningSignature(message: AssistantMessage): string | undefined 
   return signature;
 }
 
-function buildReasoningReplacement(
+function buildReasoningTextReplacement(
+  message: AssistantMessage,
+  summary: string,
+): ProposedReplacement {
+  const content: AssistantMessage["content"] = [];
+  let inserted = false;
+  for (const block of message.content) {
+    if (block.type === "thinking" && !block.redacted) {
+      if (!inserted) {
+        // Keep compressed reasoning out of the model's thinking channel so
+        // prior summaries are not imitated as the model's own reasoning.
+        content.push({
+          type: "text",
+          text: `${SOFT_REASONING_PREFIX}${summary}`,
+        });
+        inserted = true;
+      }
+      continue;
+    }
+    content.push(block);
+  }
+  if (!inserted) {
+    content.push({
+      type: "text",
+      text: `${SOFT_REASONING_PREFIX}${summary}`,
+    });
+  }
+  return { content };
+}
+
+function buildReasoningThinkingReplacement(
   message: AssistantMessage,
   summary: string,
   thinkingSignature: string,
@@ -796,12 +927,11 @@ function buildReasoningReplacement(
   for (const block of message.content) {
     if (block.type === "thinking" && !block.redacted) {
       if (!inserted) {
-        const replacement: ThinkingContent = {
+        content.push({
           type: "thinking",
           thinking: `${SOFT_REASONING_PREFIX}${summary}`,
           thinkingSignature,
-        };
-        content.push(replacement);
+        });
         inserted = true;
       }
       continue;
@@ -829,6 +959,218 @@ function buildToolResultReplacement(
   return { content };
 }
 
+interface ToolResultDedupResult {
+  edits: ContextEditEntryDraft[];
+  replacements: Map<string, StoredReplacement>;
+  effectiveEntries: ProjectedEntries;
+  savedTokens: number;
+}
+
+function splitReadNotice(text: string): { body: string; suffix: string } {
+  const separator = text.lastIndexOf("\n\n");
+  if (separator < 0) return { body: text, suffix: "" };
+  const suffix = text.slice(separator + 2);
+  if (/^\[(?:Showing lines \d+-\d+ of \d+|Line \d+ is |\d+ more lines in file)/.test(suffix)) {
+    return { body: text.slice(0, separator), suffix: text.slice(separator) };
+  }
+  return { body: text, suffix: "" };
+}
+
+function parseReadCallArgs(args: string): { path: string; startLine: number } | undefined {
+  try {
+    const value = JSON.parse(args) as { path?: unknown; offset?: unknown };
+    if (typeof value.path !== "string" || !value.path.trim()) return undefined;
+    const offset = value.offset;
+    if (offset !== undefined && (typeof offset !== "number" || !Number.isFinite(offset) || offset < 1)) {
+      return undefined;
+    }
+    return { path: value.path, startLine: offset === undefined ? 1 : Math.floor(offset) };
+  } catch {
+    return undefined;
+  }
+}
+
+function buildToolResultDedupEdits(
+  entries: ProjectedEntries,
+  compress: readonly ("reasoning" | "toolResults")[],
+  excludedTargets: ReadonlySet<string>,
+  protectedIds: ReadonlySet<string>,
+  cwd: string,
+): ToolResultDedupResult {
+  const edits: ContextEditEntryDraft[] = [];
+  const replacements = new Map<string, StoredReplacement>();
+  if (!compress.includes("toolResults")) {
+    return { edits, replacements, effectiveEntries: entries, savedTokens: 0 };
+  }
+  const toolCalls = new Map<string, string>();
+  for (const entry of entries) {
+    for (const message of entry.messages) {
+      if (message.role !== "assistant") continue;
+      for (const block of message.content) {
+        if (block.type !== "toolCall") continue;
+        try {
+          toolCalls.set(block.id, JSON.stringify(block.arguments ?? {}));
+        } catch {
+          toolCalls.set(block.id, "{}");
+        }
+      }
+    }
+  }
+  const seenReadLines = new Map<string, Map<string, string>>();
+  const seenCalls = new Map<string, { entryId: string; text: string }>();
+  for (const entry of entries) {
+    const source = entry.sourceEntry;
+    if (source.type !== "message") continue;
+    const message = source.message;
+    if (message.role !== "toolResult") continue;
+    const text = message.content
+      .filter((block): block is { type: "text"; text: string } => block.type === "text")
+      .map((block) => block.text)
+      .filter((value) => value.trim().length > 0)
+      .join("\n\n");
+    if (!text) continue;
+    const editable = !excludedTargets.has(source.id) && !protectedIds.has(source.id);
+    if (excludedTargets.has(source.id)) continue;
+    const images = message.content.filter((block): block is ImageContent => block.type === "image");
+    let replacementText: string | undefined;
+
+    if (message.toolName === "read" && typeof message.toolCallId === "string") {
+      const args = toolCalls.get(message.toolCallId);
+      const parsed = args ? parseReadCallArgs(args) : undefined;
+      if (parsed) {
+        const normalizedPath = resolvePath(cwd, parsed.path);
+        const { body, suffix } = splitReadNotice(text);
+        const lines = body.split("\n");
+        let readMap = seenReadLines.get(normalizedPath);
+        if (!readMap) {
+          readMap = new Map();
+          seenReadLines.set(normalizedPath, readMap);
+        }
+        const output: string[] = [];
+        let index = 0;
+        while (index < lines.length) {
+          const line = lines[index]!;
+          const lineNumber = parsed.startLine + index;
+          const key = `${lineNumber}\u0000${line}`;
+          const existing = readMap.get(key);
+          if (existing !== undefined) {
+            let end = index + 1;
+            while (end < lines.length) {
+              const nextKey = `${parsed.startLine + end}\u0000${lines[end]!}`;
+              if (readMap.get(nextKey) !== existing) break;
+              end += 1;
+            }
+            const endLine = parsed.startLine + end - 1;
+            output.push(
+              `[Duplicate read output for ${parsed.path} lines ${parsed.startLine + index}-${endLine} omitted; identical to earlier read result ${existing}]`,
+            );
+            index = end;
+            continue;
+          }
+          output.push(line);
+          readMap.set(key, source.id.slice(0, 8));
+          index += 1;
+        }
+        const dedupedText = `${output.join("\n")}${suffix}`;
+        if (editable && Math.ceil(dedupedText.length / 4) < Math.ceil(text.length / 4)) {
+          replacementText = dedupedText;
+        }
+      }
+    }
+
+    if (!replacementText && editable && message.toolName !== "read") {
+      const args = message.toolCallId ? (toolCalls.get(message.toolCallId) ?? "{}") : "{}";
+      const callKey = `${message.toolName}\u0000${args}`;
+      const previous = seenCalls.get(callKey);
+      if (previous && previous.text === text) {
+        const pointer = `[Duplicate ${message.toolName} result omitted; identical output is in earlier result ${previous.entryId.slice(0, 8)}]`;
+        if (Math.ceil(pointer.length / 4) < Math.ceil(text.length / 4)) replacementText = pointer;
+      } else if (!previous) {
+        seenCalls.set(callKey, { entryId: source.id, text });
+      }
+    }
+
+    if (replacementText && replacementText !== text) {
+      const replacement: StoredReplacement = {
+        content: [{ type: "text", text: replacementText }, ...images],
+      };
+      replacements.set(source.id, replacement);
+      edits.push({ type: "context_edit", targetId: source.id, replacement });
+    }
+  }
+  const effectiveEntries =
+    replacements.size > 0 ? applyStoredReplacements(entries, replacements) : entries;
+  const savedTokens =
+    replacements.size > 0
+      ? Math.max(
+          0,
+          estimateProjectedEntriesTokens(entries, new Map()) -
+            estimateProjectedEntriesTokens(entries, replacements),
+        )
+      : 0;
+  return { edits, replacements, effectiveEntries, savedTokens };
+}
+
+function buildDeterministicBlockEdits(
+  entries: ProjectedEntries,
+  model: Model<Api>,
+  compress: readonly ("reasoning" | "toolResults")[],
+  policy: ResolvedSoftCompactionPolicy,
+  excludedTargets: ReadonlySet<string>,
+  protectedIds: ReadonlySet<string>,
+  cwd: string,
+): ToolResultDedupResult {
+  const tool = buildToolResultDedupEdits(entries, compress, excludedTargets, protectedIds, cwd);
+  const edits = [...tool.edits];
+  const replacements = new Map(tool.replacements);
+  if (compress.includes("reasoning") && policy.reasoningSummary === "drop") {
+    for (const entry of tool.effectiveEntries) {
+      const source = entry.sourceEntry;
+      if (source.type !== "message") continue;
+      if (excludedTargets.has(source.id) || protectedIds.has(source.id)) continue;
+      const message = source.message;
+      if (
+        message.role !== "assistant" ||
+        message.api !== "openai-completions" ||
+        message.provider !== model.provider ||
+        message.model !== model.id
+      ) {
+        continue;
+      }
+      if (!plainReasoningSignature(message)) continue;
+      const thinkingParts: string[] = [];
+      for (const block of message.content) {
+        if (block.type === "thinking" && !block.redacted && block.thinking.trim()) {
+          thinkingParts.push(block.thinking);
+        }
+      }
+      if (thinkingParts.length === 0) continue;
+      const tokens = Math.ceil(thinkingParts.join("\n\n").length / 4);
+      if (tokens < policy.minBlockTokens) continue;
+      const content = message.content.filter(
+        (block) => !(block.type === "thinking" && !block.redacted),
+      );
+      const replacement: StoredReplacement =
+        content.length > 0
+          ? { content: content as AssistantMessage["content"] & ProposedReplacement["content"] }
+          : null;
+      replacements.set(source.id, replacement);
+      edits.push({ type: "context_edit", targetId: source.id, replacement });
+    }
+  }
+  const effectiveEntries =
+    replacements.size > 0 ? applyStoredReplacements(entries, replacements) : entries;
+  const savedTokens =
+    replacements.size > 0
+      ? Math.max(
+          0,
+          estimateProjectedEntriesTokens(entries, new Map()) -
+            estimateProjectedEntriesTokens(entries, replacements),
+        )
+      : 0;
+  return { edits, replacements, effectiveEntries, savedTokens };
+}
+
 function collectCandidates(
   projectionEntries: ProjectedEntries,
   targetModel: Model<Api>,
@@ -836,6 +1178,7 @@ function collectCandidates(
   edited: ReadonlySet<string>,
   protectedIds: ReadonlySet<string>,
   minBlockTokens: number,
+  reasoningSummary: ReasoningSummaryMode,
 ): SoftCandidate[] {
   const toolCalls = new Map<string, { name: string; args: string }>();
   for (const entry of projectionEntries) {
@@ -900,7 +1243,11 @@ function collectCandidates(
       }
       const tokens = Math.ceil(text.length / 4);
       if (tokens < minBlockTokens) continue;
-      const note = visible.length > 0 ? truncateForSummary(`Assistant outcome:\n${visible.join("\n")}`, 2000) : undefined;
+      if (reasoningSummary === "drop") continue;
+      const baseNote =
+        visible.length > 0 ? truncateForSummary(`Assistant outcome:\n${visible.join("\n")}`, 2000) : "";
+      const formatNote = reasoningSummary === "structured" ? `Required summary format:\n${STRUCTURED_REASONING_FORMAT}` : "";
+      const note = [baseNote, formatNote].filter(Boolean).join("\n\n") || undefined;
       candidates.push({
         entryId: source.id,
         kind: "reasoning",
@@ -908,7 +1255,10 @@ function collectCandidates(
         text,
         summaryPrefix: SOFT_REASONING_PREFIX,
         ...(note ? { note } : {}),
-        buildReplacement: (summary) => buildReasoningReplacement(message, summary, thinkingSignature),
+        buildReplacement: (summary) =>
+          reasoningSummary === "thinking"
+            ? buildReasoningThinkingReplacement(message, summary, thinkingSignature)
+            : buildReasoningTextReplacement(message, summary),
       });
     } else if (message.role === "toolResult" && compress.includes("toolResults")) {
       const text = message.content
@@ -1423,19 +1773,23 @@ function blockShareMeetsThreshold(
   policy: ResolvedSoftCompactionPolicy,
   projectedTokens: number,
   excludedTargets: ReadonlySet<string>,
+  cwd: string,
 ): boolean {
   const protectedIds = computeProtectedIds(entries, policy.keepRecentTokens);
+  const dedup = buildDeterministicBlockEdits(entries, model, compress, policy, excludedTargets, protectedIds, cwd);
   const candidates = collectCandidates(
-    entries,
+    dedup.effectiveEntries,
     model,
     compress,
     excludedTargets,
     protectedIds,
     policy.minBlockTokens,
+    policy.reasoningSummary,
   );
-  if (candidates.length === 0) return false;
-  const eligibleTokens = candidates.reduce((sum, candidate) => sum + candidate.tokens, 0);
-  return eligibleTokens > 0 && eligibleTokens * 100 >= projectedTokens * policy.minCompressiblePercent;
+  const eligibleTokens =
+    candidates.reduce((sum, candidate) => sum + candidate.tokens, 0) + dedup.savedTokens;
+  if (eligibleTokens <= 0) return false;
+  return eligibleTokens * 100 >= projectedTokens * policy.minCompressiblePercent;
 }
 
 async function blockNativeSoftCompaction(
@@ -1459,26 +1813,56 @@ async function blockNativeSoftCompaction(
     if (!isCurrent()) throw new Error("Soft compaction ownership changed");
   };
   const protectedIds = computeProtectedIds(contextEntries, policy.keepRecentTokens);
-  const candidates = collectCandidates(
+  const dedup = buildDeterministicBlockEdits(
     contextEntries,
+    model,
+    compress,
+    policy,
+    excludedTargets,
+    protectedIds,
+    ctx.cwd,
+  );
+  const effectiveEntries = dedup.effectiveEntries;
+  const candidates = collectCandidates(
+    effectiveEntries,
     model,
     compress,
     excludedTargets,
     protectedIds,
     policy.minBlockTokens,
+    policy.reasoningSummary,
   );
-  if (candidates.length === 0) return undefined;
-  const eligibleTokens = candidates.reduce((sum, candidate) => sum + candidate.tokens, 0);
+  const eligibleTokens =
+    candidates.reduce((sum, candidate) => sum + candidate.tokens, 0) + dedup.savedTokens;
   if (
     enforceShareThreshold &&
     (eligibleTokens <= 0 || eligibleTokens * 100 < projectedTokens * policy.minCompressiblePercent)
   ) {
     return undefined;
   }
-  const currentEstimate = estimateProjectedEntriesTokens(contextEntries, new Map());
+  const currentEstimate = estimateProjectedEntriesTokens(contextEntries, dedup.replacements);
   // Even removing every eligible block must be able to reach the acceptance limit;
   // otherwise let the regular full compaction run instead of wasting a pass.
-  if (currentEstimate - eligibleTokens > acceptLimitTokens) return undefined;
+  if (currentEstimate - candidates.reduce((sum, candidate) => sum + candidate.tokens, 0) > acceptLimitTokens) {
+    return undefined;
+  }
+  const dedupEditsByTarget = new Map(dedup.edits.map((edit) => [edit.targetId, edit]));
+  if (candidates.length === 0) {
+    const finalTokens = estimateProjectedEntriesTokens(contextEntries, dedup.replacements);
+    if (dedup.edits.length === 0 || finalTokens > acceptLimitTokens) return undefined;
+    const marker: CustomEntryDraft = {
+      type: "custom",
+      customType: SOFT_PASS_TYPE,
+      data: {
+        pass: passNumber,
+        mode: "blocks",
+        model: `${model.provider}/${model.id}`,
+        summarizers: [],
+        targets: dedup.edits.map((edit) => edit.targetId),
+      },
+    };
+    return { entries: [...dedup.edits, marker], finalTokens };
+  }
   const summarizers = resolveSummarizerModels(ctx, model, policy, candidates);
   if (summarizers.length === 0) {
     throw new Error(
@@ -1494,8 +1878,19 @@ async function blockNativeSoftCompaction(
     runtime.flushUsage();
   }
   checkCurrent();
-  let proposal = proposeEdits(candidates, summaries, contextEntries, policy.minSavingPercent);
-  if (proposal.edits.length === 0 || proposal.finalTokens > acceptLimitTokens) {
+  let proposal = proposeEdits(candidates, summaries, effectiveEntries, policy.minSavingPercent);
+  const combinedReplacements = new Map(dedup.replacements);
+  for (const edit of proposal.edits) combinedReplacements.set(edit.targetId, edit.replacement);
+  const combinedEdits = new Map(dedupEditsByTarget);
+  for (const edit of proposal.edits) combinedEdits.set(edit.targetId, edit);
+  let finalTokens =
+    combinedEdits.size > 0
+      ? estimateProjectedEntriesTokens(contextEntries, combinedReplacements)
+      : proposal.finalTokens;
+  if (
+    (proposal.edits.length === 0 || finalTokens > acceptLimitTokens) &&
+    dedup.edits.length === 0
+  ) {
     const fallbackModels = summarizers.filter(
       (entry) => entry.key !== summarizers[0]?.key && !runtime.usedModels.has(entry.key),
     );
@@ -1509,11 +1904,20 @@ async function blockNativeSoftCompaction(
       runtime.flushUsage();
     }
     checkCurrent();
-    const fallbackProposal = proposeEdits(candidates, fallbackSummaries, contextEntries, policy.minSavingPercent);
-    if (fallbackProposal.edits.length === 0 || fallbackProposal.finalTokens > acceptLimitTokens) return undefined;
+    const fallbackProposal = proposeEdits(candidates, fallbackSummaries, effectiveEntries, policy.minSavingPercent);
+    combinedReplacements.clear();
+    for (const [id, replacement] of dedup.replacements) combinedReplacements.set(id, replacement);
+    for (const edit of fallbackProposal.edits) combinedReplacements.set(edit.targetId, edit.replacement);
+    combinedEdits.clear();
+    for (const [id, edit] of dedupEditsByTarget) combinedEdits.set(id, edit);
+    for (const edit of fallbackProposal.edits) combinedEdits.set(edit.targetId, edit);
     proposal = fallbackProposal;
+    finalTokens =
+      combinedEdits.size > 0
+        ? estimateProjectedEntriesTokens(contextEntries, combinedReplacements)
+        : fallbackProposal.finalTokens;
   }
-  if (proposal.edits.length === 0 || proposal.finalTokens > acceptLimitTokens) return undefined;
+  if (combinedEdits.size === 0 || finalTokens > acceptLimitTokens) return undefined;
   const marker: CustomEntryDraft = {
     type: "custom",
     customType: SOFT_PASS_TYPE,
@@ -1522,10 +1926,10 @@ async function blockNativeSoftCompaction(
       mode: "blocks",
       model: `${model.provider}/${model.id}`,
       summarizers: summarizers.map((entry) => entry.key),
-      targets: proposal.edits.map((edit) => edit.targetId),
+      targets: [...combinedEdits.keys()],
     },
   };
-  return { entries: [...proposal.edits, marker], finalTokens: proposal.finalTokens };
+  return { entries: [...combinedEdits.values(), marker], finalTokens };
 }
 
 function compactionSettingsForModel(pi: ExtensionAPI, model: Model<Api>): {
@@ -1764,6 +2168,7 @@ async function runSoftPasses(params: {
         policy,
         currentTokens,
         currentBlockExcluded,
+        ctx.cwd,
       );
       if (shareMet) {
         const blockResult = await tryBlock(simulatedEntries, true);
@@ -1786,6 +2191,7 @@ async function runSoftPasses(params: {
         policy,
         currentTokens,
         currentBlockExcluded,
+        ctx.cwd,
       );
       const middleResult = await tryMiddle();
       if (middleResult) {
@@ -2065,6 +2471,7 @@ export async function backgroundNativeSoftCompaction(
   const backgroundPolicy: ResolvedSoftCompactionPolicy = {
     ...policy,
     concurrency: policy.background.concurrency,
+    minBlockTokens: policy.background.minBlockTokens,
   };
   return runSoftPasses({
     pi,

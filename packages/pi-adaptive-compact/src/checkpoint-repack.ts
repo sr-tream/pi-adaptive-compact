@@ -148,6 +148,7 @@ export async function repackRemoteCheckpoint(
       maxPasses: 1,
       keepRecentTokens: settings.softCompaction.keepRecentTokens,
       concurrency: settings.softCompaction.concurrency,
+      reasoningSummary: settings.softCompaction.reasoningSummary,
       background: settings.softCompaction.background,
     };
     edits =

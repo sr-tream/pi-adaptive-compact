@@ -17,6 +17,7 @@ import {
   MIDDLE_CHUNK_USER_PREFIX,
   SOFT_PASS_TYPE,
   SOFT_REASONING_PREFIX,
+  backgroundNativeSoftCompaction,
   softNativeCompactionNow,
   softPassCount,
 } from "../src/native-soft.js";
@@ -305,6 +306,9 @@ function fixture(options: {
             ...(options.policy?.minBlockTokens !== undefined
               ? { minBlockTokens: options.policy.minBlockTokens }
               : {}),
+            ...(options.policy?.reasoningSummary !== undefined
+              ? { reasoningSummary: options.policy.reasoningSummary }
+              : {}),
             ...(options.policy?.minFreePercent !== undefined
               ? { minFreePercent: options.policy.minFreePercent }
               : {}),
@@ -417,12 +421,10 @@ test("soft compaction compresses reasoning and tool results in place while prese
   assert.equal(h.calls[0]!.options.maxTokens, undefined);
   const assistant = messages.find((message) => message.role === "assistant");
   assert.ok(assistant && assistant.role === "assistant");
+  assert.equal(assistant.content.some((block) => block.type === "thinking"), false);
   assert.ok(
     assistant.content.some(
-      (block) =>
-        block.type === "thinking" &&
-        block.thinking.startsWith(SOFT_REASONING_PREFIX) &&
-        block.thinkingSignature === "reasoning_content",
+      (block) => block.type === "text" && block.text.startsWith(SOFT_REASONING_PREFIX),
     ),
   );
   assert.ok(assistant.content.some((block) => block.type === "text" && block.text === "assistant decision"));
@@ -465,8 +467,12 @@ test("soft compaction compresses reasoning and tool results in place while prese
     compat as never,
   ) as Array<Record<string, any>>;
   const convertedAssistant = converted.find((message) => message.role === "assistant" && message.tool_calls);
-  assert.equal(convertedAssistant?.reasoning_content, `${SOFT_REASONING_PREFIX}short summary`);
-  assert.equal(convertedAssistant?.content, "assistant decision");
+  assert.equal(convertedAssistant?.reasoning_content, "");
+  assert.match(
+    String(convertedAssistant?.content ?? ""),
+    new RegExp(`^${SOFT_REASONING_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}short summary`),
+  );
+  assert.match(String(convertedAssistant?.content ?? ""), /assistant decision/);
   const toolResult = messages.find((message) => message.role === "toolResult");
   assert.ok(toolResult && toolResult.role === "toolResult");
   const resultText = toolResult.content
@@ -782,21 +788,31 @@ test("soft compaction discards edits when the final projection still exceeds the
   assert.equal(h.ctxInfo.statuses.get("adaptive-compact"), undefined);
 });
 
-test("soft compaction rejects nested summary tags", async () => {
-  for (const inner of ['<summary id="bad">nested</summary>', "<summary/>"]) {
-    const h = fixture({
-      onResponse(_call, target, prompt) {
-        const text = blockIds(prompt)
-          .map((id) => `<summary id="${id}">${inner}</summary>`)
-          .join("\n");
-        return doneMessage(target, text);
-      },
-    });
-    const result = await h.runTurn();
-    assert.equal(result, undefined);
-    assert.ok(h.calls.length >= 1);
-    assert.match(h.ctxInfo.notifications.at(-1)?.message ?? "", /Soft compaction failed; using Pi compaction\./);
-  }
+test("soft compaction strips nested summary tags and rejects empty nested summaries", async () => {
+  const sanitized = fixture({
+    onResponse(_call, target, prompt) {
+      const text = blockIds(prompt)
+        .map((id) => `<summary id="${id}"><summary id="bad">nested</summary></summary>`)
+        .join("\n");
+      return doneMessage(target, text);
+    },
+  });
+  const sanitizedResult = await sanitized.runTurn();
+  assert.ok(sanitizedResult?.entries?.some((entry) => entry.type === "context_edit"));
+  assert.ok(sanitized.calls.length >= 1);
+
+  const empty = fixture({
+    onResponse(_call, target, prompt) {
+      const text = blockIds(prompt)
+        .map((id) => `<summary id="${id}"><summary/></summary>`)
+        .join("\n");
+      return doneMessage(target, text);
+    },
+  });
+  const emptyResult = await empty.runTurn();
+  assert.equal(emptyResult, undefined);
+  assert.ok(empty.calls.length >= 1);
+  assert.match(empty.ctxInfo.notifications.at(-1)?.message ?? "", /Soft compaction failed; using Pi compaction\./);
 });
 
 
@@ -1474,4 +1490,179 @@ test("threshold waits for the background job and merges it with a single foregro
     (entry) => entry.type === "custom" && entry.customType === SOFT_PASS_TYPE,
   );
   assert.equal(marker?.data?.background, true);
+});
+
+
+test("soft compaction retries omitted block summaries by splitting the batch", async () => {
+  const h = fixture({
+    model: modelOf({ contextWindow: 100_000, maxTokens: 100_000 }),
+    tokens: 99_950,
+    policy: { minCompressiblePercent: 1, minFreePercent: 0, maxPasses: 1 },
+    onResponse(call, target, prompt) {
+      const ids = blockIds(prompt);
+      const selected = call === 1 ? ids.slice(0, 1) : ids;
+      const text = selected.map((id) => `<summary id="${id}">short summary</summary>`).join("\n");
+      return doneMessage(target, text);
+    },
+  });
+  const result = await h.runTurn();
+  assert.ok(result?.entries?.some((entry) => entry.type === "context_edit"));
+  const edits = (result?.entries ?? []).filter((entry) => entry.type === "context_edit");
+  assert.equal(edits.length, 2);
+  assert.equal(h.calls.length, 3);
+});
+
+
+test("soft compaction keeps successful summaries when another block keeps failing", async () => {
+  const h = fixture({
+    model: modelOf({ contextWindow: 100_000, maxTokens: 100_000 }),
+    tokens: 99_950,
+    policy: { minCompressiblePercent: 1, minFreePercent: 0, maxPasses: 1 },
+    onResponse(_call, target, prompt) {
+      const ids = blockIds(prompt);
+      if (ids.length !== 1) {
+        // Simulate a batch-level response omitting one of the blocks.
+        const text = ids.slice(0, 1).map((id) => `<summary id="${id}">short summary</summary>`).join("\n");
+        return doneMessage(target, text);
+      }
+      const [id] = ids;
+      if (id === h.toolResultId) {
+        return doneMessage(target, `<summary id="${id}"><summary/></summary>`);
+      }
+      return doneMessage(target, `<summary id="${id}">short summary</summary>`);
+    },
+  });
+  const result = await h.runTurn();
+  const edits = (result?.entries ?? []).filter((entry) => entry.type === "context_edit");
+  assert.equal(edits.length, 1);
+  assert.equal(edits[0]!.targetId, h.assistantId);
+  assert.ok(h.calls.length >= 4);
+});
+
+
+test("soft compaction removes overlapping read tool output deterministically", async () => {
+  const lines = Array.from({ length: 30 }, (_, index) => `line-${index + 1}-${"x".repeat(90)}`);
+  let firstResultId = "";
+  let secondResultId = "";
+  const h = fixture({
+    model: modelOf({ contextWindow: 100_000, maxTokens: 100_000 }),
+    tokens: 99_950,
+    policy: { minBlockTokens: 1024, minCompressiblePercent: 1, minFreePercent: 0, maxPasses: 1 },
+    afterMessages(manager) {
+      manager.appendMessage({
+        role: "assistant",
+        api: "openai-completions",
+        provider: "test",
+        model: "glm-test",
+        content: [{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "/tmp/demo.txt", offset: 1, limit: 20 } }],
+        usage: USAGE,
+        stopReason: "toolUse",
+        timestamp: 20,
+      } as AssistantMessage);
+      firstResultId = manager.appendMessage({
+        role: "toolResult",
+        toolCallId: "read-1",
+        toolName: "read",
+        content: [{ type: "text", text: lines.slice(0, 20).join("\n") }],
+        isError: false,
+        timestamp: 21,
+      } as ToolResultMessage);
+      manager.appendMessage({
+        role: "assistant",
+        api: "openai-completions",
+        provider: "test",
+        model: "glm-test",
+        content: [{ type: "toolCall", id: "read-2", name: "read", arguments: { path: "/tmp/demo.txt", offset: 11, limit: 20 } }],
+        usage: USAGE,
+        stopReason: "toolUse",
+        timestamp: 22,
+      } as AssistantMessage);
+      secondResultId = manager.appendMessage({
+        role: "toolResult",
+        toolCallId: "read-2",
+        toolName: "read",
+        content: [{ type: "text", text: lines.slice(10, 30).join("\n") }],
+        isError: false,
+        timestamp: 23,
+      } as ToolResultMessage);
+    },
+  });
+  const result = await h.runTurn();
+  const edits = (result?.entries ?? []).filter((entry) => entry.type === "context_edit");
+  const second = edits.find((entry) => entry.targetId === secondResultId);
+  assert.ok(second);
+  const text = (second.replacement.content as Array<{ type: string; text?: string }>)
+    .map((block) => block.text ?? "")
+    .join("");
+  assert.match(text, /Duplicate read output for \/tmp\/demo\.txt lines 11-20 omitted/);
+  assert.ok(text.includes(firstResultId.slice(0, 8)));
+  assert.ok(text.includes(lines[29]!));
+  assert.equal(edits.some((entry) => entry.targetId === firstResultId), false);
+  // The duplicated range itself is gone from the later result.
+  assert.equal(text.includes(lines[12]!), false);
+});
+
+test("background soft compaction uses its own minBlockTokens threshold", async () => {
+  const h = fixture({
+    model: modelOf({ contextWindow: 10_000, maxTokens: 2_000 }),
+    tokens: 6_000,
+    reasoningText: "r".repeat(6_000),
+    toolText: "t".repeat(6_000),
+    background: { enabled: true, startPercent: 50, concurrency: 2, maxPasses: 3, minBlockTokens: 2_048 },
+  });
+  const result = await backgroundNativeSoftCompaction(
+    h.mock.pi,
+    h.ctxInfo.ctx,
+    h.settingsState.settings,
+    h.manager.buildSessionProjection().entries,
+    6_000,
+    9_900,
+    7_000,
+    h.manager.getBranch(),
+    new AbortController().signal,
+    () => true,
+  );
+  assert.equal(result, undefined);
+  assert.equal(h.calls.length, 0);
+});
+
+
+test("structured reasoning summary prompts include branches, rejection evidence and confidence", async () => {
+  const h = fixture({ policy: { reasoningSummary: "structured" } });
+  const result = await h.runTurn();
+  assert.ok(result?.entries?.some((entry) => entry.type === "context_edit"));
+  assert.ok(h.calls.length >= 1);
+  const prompt = h.calls[0]!.prompt;
+  assert.match(prompt, /Required summary format:/);
+  assert.match(prompt, /Hypotheses:/);
+  assert.match(prompt, /rejected\|chosen/);
+  assert.match(prompt, /confidence: verified\|unverified/);
+  assert.match(prompt, /Do not invent verification/);
+});
+
+test("reasoningSummary drop removes thinking blocks without sending them to the summarizer", async () => {
+  const h = fixture({ policy: { reasoningSummary: "drop" } });
+  const result = await h.runTurn();
+  const edit = (result?.entries ?? []).find(
+    (entry) => entry.type === "context_edit" && entry.targetId === h.assistantId,
+  );
+  assert.ok(edit && edit.type === "context_edit" && edit.replacement);
+  const blocks = (edit.replacement.content as Array<{ type: string }>) ?? [];
+  assert.equal(blocks.some((block) => block.type === "thinking"), false);
+  assert.ok(blocks.some((block) => block.type === "toolCall"));
+  assert.ok(h.calls.every((call) => !call.prompt.includes("reasoning-")));
+});
+
+test("reasoningSummary thinking opt-in keeps compressed reasoning in the thinking channel", async () => {
+  const h = fixture({ policy: { reasoningSummary: "thinking" } });
+  const result = await h.runTurn();
+  const edit = (result?.entries ?? []).find(
+    (entry) => entry.type === "context_edit" && entry.targetId === h.assistantId,
+  );
+  assert.ok(edit && edit.type === "context_edit" && edit.replacement);
+  const blocks = (edit.replacement.content as Array<{ type: string; thinking?: string; thinkingSignature?: string }>) ?? [];
+  const thinking = blocks.find((block) => block.type === "thinking");
+  assert.ok(thinking);
+  assert.ok(thinking.thinking?.startsWith(SOFT_REASONING_PREFIX));
+  assert.equal(thinking.thinkingSignature, "reasoning_content");
 });

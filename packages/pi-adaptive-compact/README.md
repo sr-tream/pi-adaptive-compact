@@ -78,12 +78,14 @@ A small soft-compaction example using the active model as summarizer:
   "softCompaction": {
     "minBlockTokens": 1024,
     "minSavingPercent": 20,
+    "reasoningSummary": "structured",
     "concurrency": 4,
     "background": {
       "enabled": true,
       "startPercent": 50,
       "concurrency": 2,
-      "maxPasses": 3
+      "maxPasses": 3,
+      "minBlockTokens": 2048
     },
     "summarizer": "self",
     "models": {
@@ -101,9 +103,12 @@ Main soft-compaction controls:
 
 - **`minBlockTokens`** (default `1024`) — skip reasoning/tool blocks below this estimated size before making summary requests.
 - **`minSavingPercent`** (default `20`) — discard summaries that save less than this percentage of the original block/chunk.
+- **`reasoningSummary`** (default `structured`) — `structured` stores branches/evidence/confidence in an assistant text block; `prose` uses a plain text summary; `drop` removes old thinking blocks without a summarizer call; `thinking` is the legacy opt-in inside the reasoning channel (may cause format mimicry).
 - **`concurrency`** — parallel summary requests for foreground/manual soft passes.
 - **`background.enabled`** (default `false`) — prepare soft drafts when occupancy reaches `background.startPercent` (default `50`).
 - **`background.concurrency`** — separate parallel request budget for background summaries. Keep headroom for the main agent if your provider limits concurrent requests.
+- **`background.minBlockTokens`** — separate block-size threshold for background passes (default `2048` vs foreground `1024`), so slower background work skips smaller blocks.
+- **Deterministic tool-output deduplication** — before summarization, overlapping `read` tool outputs for the same file keep identical overlapping lines only in the earlier result (the later result gets a compact marker referencing it), and repeated identical tool-call outputs are replaced with a reference to the earlier result.
 - **`maxPasses`** — foreground/blocking soft-pass budget. Background passes use the separate `background.maxPasses` budget.
 - **`middleCompaction.enabled`** (default `true`) — allow whole middle conversation chunks to be summarized on intermediate passes.
 
