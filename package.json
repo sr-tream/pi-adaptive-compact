@@ -1,14 +1,14 @@
 {
-  "name": "pi-codex-compact-fork",
+  "name": "pi-adaptive-compact-workspace",
   "private": true,
   "type": "module",
   "workspaces": [
-    "packages/pi-codex-compact"
+    "packages/pi-adaptive-compact"
   ],
   "scripts": {
-    "build": "npm --workspace @narumitw/pi-codex-compact run build",
-    "test": "vitest run packages/pi-codex-compact/test",
-    "typecheck": "npm --workspace @narumitw/pi-codex-compact run typecheck"
+    "build": "npm --workspace pi-adaptive-compact run build",
+    "test": "vitest run packages/pi-adaptive-compact/test",
+    "typecheck": "npm --workspace pi-adaptive-compact run typecheck"
   },
   "dependencies": {
     "esbuild": "0.28.2"
