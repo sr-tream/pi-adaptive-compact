@@ -85,6 +85,7 @@ interface SoftBackgroundJob {
   settingsKey: string;
   sessionId: string;
   done: boolean;
+  idle: boolean;
   drafts?: SessionBoundaryDraft[];
   error?: unknown;
   promise: Promise<SessionBoundaryDraft[] | undefined>;
@@ -420,6 +421,8 @@ export function createAdaptiveCompactExtension(
         run?: ContinuationRun;
         softBackground?: SoftBackgroundJob;
         softBackgroundFailed?: boolean;
+        idleSoftTimer?: ReturnType<typeof setTimeout>;
+        runHadUserInput?: boolean;
       };
     const nativeCompactionSettings = (model: Model<Api>) => {
       const raw = pi.getSettings() as {
@@ -470,7 +473,13 @@ export function createAdaptiveCompactExtension(
       }
       return !hasActiveCheckpointClaim(branch);
     };
+    const clearIdleSoftTimer = (owner: Owner) => {
+      if (owner.idleSoftTimer === undefined) return;
+      clearTimeout(owner.idleSoftTimer);
+      owner.idleSoftTimer = undefined;
+    };
     const cancelSoftBackground = (owner: Owner, ctx?: ExtensionContext) => {
+      clearIdleSoftTimer(owner);
       const job = owner.softBackground;
       owner.softBackground = undefined;
       if (job && !job.done) job.controller.abort();
@@ -546,22 +555,19 @@ export function createAdaptiveCompactExtension(
     const startSoftBackground = (
       owner: Owner,
       ctx: ExtensionContext,
-      event: TurnEndEvent,
       settings: Readonly<AdaptiveCompactSettings>,
       model: Model<Api>,
       policy: NonNullable<ReturnType<typeof resolveSoftCompactionPolicy>>,
       projectedTokens: number,
       thresholdTokens: number,
       goalTokens: number,
+      idle: boolean,
     ) => {
       if (!policy.background.enabled || owner.softBackground || owner.softBackgroundFailed) return;
-      if (event.entries.length > 0) return;
-      if (event.message.role !== "assistant") return;
-      if (event.message.stopReason !== "stop" && event.message.stopReason !== "toolUse") return;
+      clearIdleSoftTimer(owner);
       const branch = ctx.sessionManager.getBranch();
       const snapshotBranch = branch.slice();
-      const contextEntries =
-        event.context?.contextEntries ?? ctx.sessionManager.buildSessionProjection().entries;
+      const contextEntries = ctx.sessionManager.buildSessionProjection().entries;
       const snapshotLength = snapshotBranch.length;
       const modelKey = `${model.provider}/${model.id}/${model.api}`;
       const settingsKey = JSON.stringify(settings);
@@ -592,6 +598,7 @@ export function createAdaptiveCompactExtension(
         settingsKey,
         sessionId: owner.sessionId,
         done: false,
+        idle,
         promise: Promise.resolve(undefined),
       };
       owner.softBackground = job;
@@ -636,6 +643,91 @@ export function createAdaptiveCompactExtension(
           return undefined;
         },
       );
+    };
+
+    const idleSoftDelayMs = (
+      ctx: ExtensionContext,
+      settings: Readonly<AdaptiveCompactSettings>,
+    ): number | undefined => {
+      const minutes = settings.softCompaction.background.idleTriggerMinutes;
+      if (!(minutes > 0)) return undefined;
+      const promptCache = ctx.model?.promptCache;
+      const ttlSeconds =
+        process.env.PI_CACHE_RETENTION === "long"
+          ? (promptCache?.long ?? promptCache?.short)
+          : (promptCache?.short ?? promptCache?.long);
+      if (typeof ttlSeconds === "number" && Number.isFinite(ttlSeconds) && ttlSeconds > 0) {
+        return Math.max(1000, Math.floor(ttlSeconds * 1000 * 0.9));
+      }
+      return minutes * 60_000;
+    };
+
+    const runIdleSoftBackground = (owner: Owner, ctx: ExtensionContext) => {
+      if (
+        owners.get(ctx.sessionManager) !== owner ||
+        owner.controller.signal.aborted ||
+        ctx.signal?.aborted ||
+        owner.operation ||
+        owner.softBackground ||
+        owner.softBackgroundFailed
+      ) {
+        return;
+      }
+      const state = settingsRuntime.get();
+      const settings = state.settings;
+      if (!settings.enabled) return;
+      const model = ctx.model;
+      if (!model) return;
+      if (resolveCompactionRoute(model, settings).kind !== "native") return;
+      if (hasActiveCheckpointClaim(ctx.sessionManager.getBranch())) return;
+      const policy = resolveSoftCompactionPolicy(settings, model);
+      if (!policy || !policy.background.enabled || policy.background.idleTriggerMinutes <= 0) return;
+      const usage = ctx.getContextUsage();
+      const contextTokens =
+        usage && usage.tokens !== null && Number.isFinite(usage.tokens) ? usage.tokens : undefined;
+      const contextWindow =
+        usage && Number.isSafeInteger(usage.contextWindow) && usage.contextWindow > 0
+          ? usage.contextWindow
+          : undefined;
+      if (contextTokens === undefined || contextWindow === undefined) return;
+      const compactionSettings = nativeCompactionSettings(model);
+      if (
+        !compactionSettings.enabled ||
+        !Number.isSafeInteger(compactionSettings.reserveTokens) ||
+        compactionSettings.reserveTokens < 0
+      ) {
+        return;
+      }
+      const thresholdTokens = contextWindow - compactionSettings.reserveTokens;
+      if (thresholdTokens <= 0) return;
+      const goalTokens = Math.min(
+        thresholdTokens,
+        Math.floor((contextWindow * (100 - policy.minFreePercent)) / 100),
+      );
+      startSoftBackground(owner, ctx, settings, model, policy, contextTokens, thresholdTokens, goalTokens, true);
+    };
+
+    const scheduleIdleSoftBackground = (owner: Owner, ctx: ExtensionContext) => {
+      clearIdleSoftTimer(owner);
+      const settings = settingsRuntime.get().settings;
+      if (
+        !settings.enabled ||
+        !settings.softCompaction.background.enabled ||
+        settings.softCompaction.background.idleTriggerMinutes <= 0
+      ) {
+        return;
+      }
+      const model = ctx.model;
+      if (!model || !resolveSoftCompactionPolicy(settings, model)) return;
+      const delay = idleSoftDelayMs(ctx, settings);
+      if (delay === undefined) return;
+      const timer = setTimeout(() => {
+        if (owner.idleSoftTimer !== timer) return;
+        owner.idleSoftTimer = undefined;
+        runIdleSoftBackground(owner, ctx);
+      }, delay);
+      timer.unref?.();
+      owner.idleSoftTimer = timer;
     };
 
     const onSoftTurnEnd = async (event: TurnEndEvent, ctx: ExtensionContext) => {
@@ -732,13 +824,13 @@ export function createAdaptiveCompactExtension(
           startSoftBackground(
             owner,
             ctx,
-            event,
             settings,
             model,
             policy,
             contextTokens,
             thresholdTokens,
             goalTokens,
+            false,
           );
         }
         return;
@@ -941,6 +1033,7 @@ export function createAdaptiveCompactExtension(
       handler: async (args, ctx) => {
         if (args.trim()) throw new Error("Usage: /adaptive-compact");
         const owner = ownerFor(ctx);
+        clearIdleSoftTimer(owner);
         const controller = owner.controller;
         const { showAdaptiveCompactMenu } = await import("./settings-menu.js");
         if (owners.get(ctx.sessionManager) !== owner || controller.signal.aborted) return;
@@ -951,7 +1044,10 @@ export function createAdaptiveCompactExtension(
             owner.background?.cancel();
             cancelSoftBackground(owner, ctx);
             owner.softBackgroundFailed = false;
-            if (!owner.controller.signal.aborted) syncTurnEnd();
+            if (!owner.controller.signal.aborted) {
+              syncTurnEnd();
+              scheduleIdleSoftBackground(owner, ctx);
+            }
           },
           isCurrent: () =>
             owners.get(ctx.sessionManager) === owner &&
@@ -990,6 +1086,13 @@ export function createAdaptiveCompactExtension(
           },
           onSoftCompact: () => runSoftCompactionNow(ctx),
         });
+        if (
+          owners.get(ctx.sessionManager) === owner &&
+          !controller.signal.aborted &&
+          !ctx.signal?.aborted
+        ) {
+          scheduleIdleSoftBackground(owner, ctx);
+        }
       },
     });
 
@@ -1030,12 +1133,23 @@ export function createAdaptiveCompactExtension(
         return;
       }
       syncTurnEnd();
+      scheduleIdleSoftBackground(owner, ctx);
       if (ctx.hasUI && state.kind === "invalid") {
         ctx.ui.notify(
           `Invalid pi-adaptive-compact.json; using defaults without overwriting it. ${terminalText(state.issue ?? "unknown validation error")}`,
           "warning",
         );
       }
+    });
+
+    pi.on("input", (event, ctx) => {
+      const owner = ownerFor(ctx);
+      if (event.source === "extension") {
+        if (owner.runHadUserInput !== true) owner.runHadUserInput = false;
+        return;
+      }
+      owner.runHadUserInput = true;
+      clearIdleSoftTimer(owner);
     });
 
     pi.on("before_agent_start", (event, ctx) => {
@@ -1069,6 +1183,7 @@ export function createAdaptiveCompactExtension(
 
     pi.on("session_before_compact", (event, ctx) => {
       const owner = ownerFor(ctx);
+      clearIdleSoftTimer(owner);
       cancelSoftBackground(owner, ctx);
       const run = owner.run;
       const forcePrompt = owner.forcePrompt;
@@ -1292,9 +1407,13 @@ export function createAdaptiveCompactExtension(
       if (run) run.pending = undefined;
     });
 
-    pi.on("agent_settled", (_event, ctx) => {
+    pi.on("agent_settled", (event, ctx) => {
       const owner = owners.get(ctx.sessionManager);
-      if (owner) clearRun(owner);
+      if (!owner) return;
+      clearRun(owner);
+      const userActive = owner.runHadUserInput !== false;
+      owner.runHadUserInput = undefined;
+      if (!event.aborted && userActive) scheduleIdleSoftBackground(owner, ctx);
     });
 
     pi.on("cache_warming_decision", (_event, ctx) => {
@@ -1332,6 +1451,23 @@ export function createAdaptiveCompactExtension(
         }
       }
       if (!settings.enabled) return undefined;
+      const idleOwner = state;
+      const idleJob = idleOwner?.softBackground;
+      if (
+        idleOwner &&
+        idleJob?.idle &&
+        idleJob.done &&
+        idleJob.drafts?.length &&
+        !idleOwner.operation &&
+        softBackgroundSnapshotValid(idleJob, idleOwner, ctx, settings)
+      ) {
+        idleOwner.softBackground = undefined;
+        idleOwner.softBackgroundFailed = false;
+        ctx.ui.setStatus(STATUS_KEY, undefined);
+        applySoftDrafts(ctx, idleJob.drafts);
+        const projection = ctx.sessionManager.buildSessionProjection();
+        return { messages: mergedRepackMessages(event.messages, projection.messages) };
+      }
       const repackCheckpoint = activeCheckpoint(ctx);
       if (
         repackCheckpoint &&
@@ -1662,6 +1798,7 @@ export function createAdaptiveCompactExtension(
         owner.softBackgroundFailed = false;
         clearRun(owner);
         owner.compressedImageModel = undefined;
+        scheduleIdleSoftBackground(owner, ctx);
       }
     });
 
@@ -1703,6 +1840,8 @@ export function createAdaptiveCompactExtension(
             : "The active Responses checkpoint cannot replay directly on this provider/API. For a compatible API/profile, the next request transfers it through its issuing provider as a plaintext summary; otherwise only the fallback marker and recent messages remain available.";
         ctx.ui.notify(native ? guidance : remoteGuidance, "warning");
       }
+      const idleOwner = owners.get(ctx.sessionManager);
+      if (idleOwner) scheduleIdleSoftBackground(idleOwner, ctx);
     });
 
     pi.on("session_shutdown", async (_event, ctx) => {

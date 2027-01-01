@@ -49,7 +49,8 @@ var DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS = Object.freeze({
   startPercent: 50,
   concurrency: 2,
   maxPasses: 3,
-  minBlockTokens: 2048
+  minBlockTokens: 2048,
+  idleTriggerMinutes: 5
 });
 var DEFAULT_SOFT_COMPACTION_SETTINGS = Object.freeze({
   minCompressiblePercent: 50,
@@ -120,7 +121,7 @@ var SOFT_MIDDLE_KEYS = /* @__PURE__ */ new Set([
   "minChunkTokens",
   "maxSelectionRounds"
 ]);
-var SOFT_BACKGROUND_KEYS = /* @__PURE__ */ new Set(["enabled", "startPercent", "concurrency", "maxPasses", "minBlockTokens"]);
+var SOFT_BACKGROUND_KEYS = /* @__PURE__ */ new Set(["enabled", "startPercent", "concurrency", "maxPasses", "minBlockTokens", "idleTriggerMinutes"]);
 var SOFT_MODEL_KEYS = /* @__PURE__ */ new Set([
   "compress",
   "reasoningSummary",
@@ -257,7 +258,8 @@ function normalizeSoftBackgroundCompactionSettings(value) {
       startPercent: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.startPercent,
       concurrency: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.concurrency,
       maxPasses: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.maxPasses,
-      minBlockTokens: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokens
+      minBlockTokens: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokens,
+      idleTriggerMinutes: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.idleTriggerMinutes
     };
   }
   if (!isRecord(value) || !Object.keys(value).every((key) => SOFT_BACKGROUND_KEYS.has(key))) return void 0;
@@ -267,7 +269,8 @@ function normalizeSoftBackgroundCompactionSettings(value) {
     startPercent: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.startPercent,
     concurrency: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.concurrency,
     maxPasses: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.maxPasses,
-    minBlockTokens: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokens
+    minBlockTokens: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokens,
+    idleTriggerMinutes: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.idleTriggerMinutes
   };
   if (Object.hasOwn(value, "startPercent")) {
     const startPercent = value.startPercent;
@@ -290,6 +293,11 @@ function normalizeSoftBackgroundCompactionSettings(value) {
     const minBlockTokens = value.minBlockTokens;
     if (!validInteger(minBlockTokens, 0, 1e7)) return void 0;
     settings.minBlockTokens = minBlockTokens;
+  }
+  if (Object.hasOwn(value, "idleTriggerMinutes")) {
+    const idleTriggerMinutes = value.idleTriggerMinutes;
+    if (!validInteger(idleTriggerMinutes, 0, 1440)) return void 0;
+    settings.idleTriggerMinutes = idleTriggerMinutes;
   }
   return settings;
 }
@@ -582,4 +590,4 @@ export {
   resolveSoftCompactionPolicy,
   createAdaptiveCompactSettingsRuntime
 };
-//# sourceMappingURL=chunk-AUSBAEUX.ts.map
+//# sourceMappingURL=chunk-WS2FNT5O.ts.map

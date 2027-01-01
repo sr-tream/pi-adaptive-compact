@@ -45,6 +45,7 @@ export interface SoftBackgroundCompactionSettings {
   concurrency: number;
   maxPasses: number;
   minBlockTokens: number;
+  idleTriggerMinutes: number;
 }
 
 export interface SoftCompactionSettings {
@@ -107,6 +108,7 @@ export const DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS: Readonly<SoftBackgroun
   concurrency: 2,
   maxPasses: 3,
   minBlockTokens: 2048,
+  idleTriggerMinutes: 5,
 });
 
 export const DEFAULT_SOFT_COMPACTION_SETTINGS: Readonly<SoftCompactionSettings> = Object.freeze({
@@ -182,7 +184,7 @@ const SOFT_MIDDLE_KEYS = new Set([
   "minChunkTokens",
   "maxSelectionRounds",
 ]);
-const SOFT_BACKGROUND_KEYS = new Set(["enabled", "startPercent", "concurrency", "maxPasses", "minBlockTokens"]);
+const SOFT_BACKGROUND_KEYS = new Set(["enabled", "startPercent", "concurrency", "maxPasses", "minBlockTokens", "idleTriggerMinutes"]);
 const SOFT_MODEL_KEYS = new Set([
   "compress",
   "reasoningSummary",
@@ -364,6 +366,7 @@ function normalizeSoftBackgroundCompactionSettings(
       concurrency: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.concurrency,
       maxPasses: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.maxPasses,
       minBlockTokens: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokens,
+      idleTriggerMinutes: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.idleTriggerMinutes,
     };
   }
   if (!isRecord(value) || !Object.keys(value).every((key) => SOFT_BACKGROUND_KEYS.has(key))) return undefined;
@@ -374,6 +377,7 @@ function normalizeSoftBackgroundCompactionSettings(
     concurrency: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.concurrency,
     maxPasses: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.maxPasses,
     minBlockTokens: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokens,
+    idleTriggerMinutes: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.idleTriggerMinutes,
   };
   if (Object.hasOwn(value, "startPercent")) {
     const startPercent = value.startPercent;
@@ -396,6 +400,11 @@ function normalizeSoftBackgroundCompactionSettings(
     const minBlockTokens = value.minBlockTokens;
     if (!validInteger(minBlockTokens, 0, 10_000_000)) return undefined;
     settings.minBlockTokens = minBlockTokens;
+  }
+  if (Object.hasOwn(value, "idleTriggerMinutes")) {
+    const idleTriggerMinutes = value.idleTriggerMinutes;
+    if (!validInteger(idleTriggerMinutes, 0, 1440)) return undefined;
+    settings.idleTriggerMinutes = idleTriggerMinutes;
   }
   return settings;
 }

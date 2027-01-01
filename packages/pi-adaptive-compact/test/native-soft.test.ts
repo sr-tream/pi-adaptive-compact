@@ -1666,3 +1666,88 @@ test("reasoningSummary thinking opt-in keeps compressed reasoning in the thinkin
   assert.ok(thinking.thinking?.startsWith(SOFT_REASONING_PREFIX));
   assert.equal(thinking.thinkingSignature, "reasoning_content");
 });
+
+test("idle background soft compaction starts after the idle delay and applies drafts before the next request", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const h = fixture({
+      tokens: 3_000,
+      background: { enabled: true, startPercent: 50, concurrency: 2, maxPasses: 3 },
+    });
+    assert.equal(await h.runTurn(), undefined);
+    const settled = h.mock.events.get("agent_settled")?.[0];
+    assert.ok(settled);
+    await settled({ type: "agent_settled", aborted: false }, h.ctxInfo.ctx);
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    assert.ok(h.calls.length >= 1);
+    const contextHandler = h.mock.events.get("context_with_system")?.[0];
+    assert.ok(contextHandler);
+    const response = (await contextHandler(
+      { type: "context_with_system", messages: h.manager.buildSessionProjection().messages },
+      h.ctxInfo.ctx,
+    )) as { messages?: Array<{ role: string; content?: unknown }> } | undefined;
+    assert.ok(response?.messages);
+    const branch = h.manager.getBranch();
+    assert.ok(branch.some((entry) => entry.type === "context_edit"));
+    const marker = branch.find((entry) => entry.type === "custom" && entry.customType === SOFT_PASS_TYPE);
+    assert.equal(marker?.data?.background, true);
+    assert.ok(
+      response.messages.some(
+        (message) =>
+          message.role === "assistant" &&
+          Array.isArray(message.content) &&
+          message.content.some(
+            (block: { type?: string; text?: string }) =>
+              block.type === "text" && typeof block.text === "string" && block.text.startsWith(SOFT_REASONING_PREFIX),
+          ),
+      ),
+    );
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("user activity cancels the pending idle background soft compaction timer", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const h = fixture({
+      tokens: 3_000,
+      background: { enabled: true, startPercent: 50, concurrency: 2, maxPasses: 3 },
+    });
+    assert.equal(await h.runTurn(), undefined);
+    const settled = h.mock.events.get("agent_settled")?.[0];
+    const input = h.mock.events.get("input")?.[0];
+    assert.ok(settled && input);
+    await settled({ type: "agent_settled", aborted: false }, h.ctxInfo.ctx);
+    await input({ type: "input", text: "hello", source: "interactive" }, h.ctxInfo.ctx);
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    assert.equal(h.calls.length, 0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("extension and background activity does not cancel or postpone the idle timer", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const h = fixture({
+      tokens: 3_000,
+      background: { enabled: true, startPercent: 50, concurrency: 2, maxPasses: 3 },
+    });
+    assert.equal(await h.runTurn(), undefined);
+    const settled = h.mock.events.get("agent_settled")?.[0];
+    const input = h.mock.events.get("input")?.[0];
+    assert.ok(settled && input);
+    await settled({ type: "agent_settled", aborted: false }, h.ctxInfo.ctx);
+    await input({ type: "input", text: "background task update", source: "extension" }, h.ctxInfo.ctx);
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    await settled({ type: "agent_settled", aborted: false }, h.ctxInfo.ctx);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    assert.ok(h.calls.length >= 1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
