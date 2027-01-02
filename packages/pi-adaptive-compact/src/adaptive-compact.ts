@@ -564,6 +564,7 @@ export function createAdaptiveCompactExtension(
       idle: boolean,
     ) => {
       if (!policy.background.enabled || owner.softBackground || owner.softBackgroundFailed) return;
+      if (softPassCount(ctx.sessionManager.getBranch(), "background") >= policy.background.maxPasses) return;
       clearIdleSoftTimer(owner);
       const branch = ctx.sessionManager.getBranch();
       const snapshotBranch = branch.slice();
@@ -619,7 +620,6 @@ export function createAdaptiveCompactExtension(
           job.done = true;
           job.drafts = drafts;
           if (owner.softBackground === job) {
-            if (!drafts?.length) owner.softBackgroundFailed = true;
             if (
               !owner.operation &&
               owners.get(ctx.sessionManager) === owner &&

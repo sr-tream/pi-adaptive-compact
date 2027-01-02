@@ -50,6 +50,7 @@ var DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS = Object.freeze({
   concurrency: 2,
   maxPasses: 3,
   minBlockTokens: 2048,
+  minBlockTokensFloor: 1024,
   idleTriggerMinutes: 5
 });
 var DEFAULT_SOFT_COMPACTION_SETTINGS = Object.freeze({
@@ -121,7 +122,7 @@ var SOFT_MIDDLE_KEYS = /* @__PURE__ */ new Set([
   "minChunkTokens",
   "maxSelectionRounds"
 ]);
-var SOFT_BACKGROUND_KEYS = /* @__PURE__ */ new Set(["enabled", "startPercent", "concurrency", "maxPasses", "minBlockTokens", "idleTriggerMinutes"]);
+var SOFT_BACKGROUND_KEYS = /* @__PURE__ */ new Set(["enabled", "startPercent", "concurrency", "maxPasses", "minBlockTokens", "minBlockTokensFloor", "idleTriggerMinutes"]);
 var SOFT_MODEL_KEYS = /* @__PURE__ */ new Set([
   "compress",
   "reasoningSummary",
@@ -259,6 +260,7 @@ function normalizeSoftBackgroundCompactionSettings(value) {
       concurrency: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.concurrency,
       maxPasses: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.maxPasses,
       minBlockTokens: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokens,
+      minBlockTokensFloor: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokensFloor,
       idleTriggerMinutes: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.idleTriggerMinutes
     };
   }
@@ -270,6 +272,7 @@ function normalizeSoftBackgroundCompactionSettings(value) {
     concurrency: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.concurrency,
     maxPasses: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.maxPasses,
     minBlockTokens: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokens,
+    minBlockTokensFloor: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.minBlockTokensFloor,
     idleTriggerMinutes: DEFAULT_SOFT_BACKGROUND_COMPACTION_SETTINGS.idleTriggerMinutes
   };
   if (Object.hasOwn(value, "startPercent")) {
@@ -293,6 +296,11 @@ function normalizeSoftBackgroundCompactionSettings(value) {
     const minBlockTokens = value.minBlockTokens;
     if (!validInteger(minBlockTokens, 0, 1e7)) return void 0;
     settings.minBlockTokens = minBlockTokens;
+  }
+  if (Object.hasOwn(value, "minBlockTokensFloor")) {
+    const floor = value.minBlockTokensFloor;
+    if (!validInteger(floor, 0, 1e7)) return void 0;
+    settings.minBlockTokensFloor = floor;
   }
   if (Object.hasOwn(value, "idleTriggerMinutes")) {
     const idleTriggerMinutes = value.idleTriggerMinutes;
@@ -590,4 +598,4 @@ export {
   resolveSoftCompactionPolicy,
   createAdaptiveCompactSettingsRuntime
 };
-//# sourceMappingURL=chunk-WS2FNT5O.ts.map
+//# sourceMappingURL=chunk-IQGW75M5.ts.map

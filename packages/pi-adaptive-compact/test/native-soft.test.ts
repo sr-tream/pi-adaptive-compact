@@ -1751,3 +1751,156 @@ test("extension and background activity does not cancel or postpone the idle tim
     vi.useRealTimers();
   }
 });
+
+test("background soft compaction lowers minBlockTokens on later rounds based on added context", async () => {
+  let mediumId = "";
+  const h = fixture({
+    tokens: 6_000,
+    background: {
+      enabled: true,
+      startPercent: 50,
+      concurrency: 2,
+      maxPasses: 3,
+      minBlockTokens: 1_536,
+      minBlockTokensFloor: 1_024,
+    },
+    middleCompaction: { enabled: false },
+    afterMessages(manager) {
+      manager.appendMessage({
+        role: "assistant",
+        api: "openai-completions",
+        provider: "test",
+        model: "glm-test",
+        content: [{ type: "toolCall", id: "medium-call", name: "bash", arguments: { command: "cat medium" } }],
+        usage: USAGE,
+        stopReason: "toolUse",
+        timestamp: 10,
+      } as AssistantMessage);
+      mediumId = manager.appendMessage({
+        role: "toolResult",
+        toolCallId: "medium-call",
+        toolName: "bash",
+        content: [{ type: "text", text: "m".repeat(5_000) }],
+        isError: false,
+        timestamp: 11,
+      } as ToolResultMessage);
+    },
+  });
+  const signal = new AbortController().signal;
+  const first = await backgroundNativeSoftCompaction(
+    h.mock.pi,
+    h.ctxInfo.ctx,
+    h.settingsState.settings,
+    h.manager.buildSessionProjection().entries,
+    6_000,
+    9_900,
+    7_000,
+    h.manager.getBranch(),
+    signal,
+    () => true,
+  );
+  assert.ok(first);
+  const marker1 = first.find((entry) => entry.type === "custom" && entry.customType === SOFT_PASS_TYPE);
+  assert.ok(marker1 && marker1.type === "custom");
+  assert.equal(marker1.data?.minBlockTokens, 1_536);
+  assert.equal(
+    first.some((entry) => entry.type === "context_edit" && entry.targetId === mediumId),
+    false,
+  );
+  h.applyEntries(first);
+  h.manager.appendMessage({
+    role: "user",
+    content: [{ type: "text", text: "g".repeat(3_000) }],
+    timestamp: 100,
+  });
+  const second = await backgroundNativeSoftCompaction(
+    h.mock.pi,
+    h.ctxInfo.ctx,
+    h.settingsState.settings,
+    h.manager.buildSessionProjection().entries,
+    6_500,
+    9_900,
+    7_000,
+    h.manager.getBranch(),
+    signal,
+    () => true,
+  );
+  assert.ok(second);
+  const marker2 = second.find((entry) => entry.type === "custom" && entry.customType === SOFT_PASS_TYPE);
+  assert.ok(marker2 && marker2.type === "custom");
+  assert.equal(marker2.data?.minBlockTokens, 1_024);
+  assert.ok(second.some((entry) => entry.type === "context_edit" && entry.targetId === mediumId));
+  const previousTargets = new Set(marker1.data?.targets as string[]);
+  const currentTargets = marker2.data?.targets as string[];
+  assert.ok(currentTargets.every((target) => !previousTargets.has(target)));
+});
+
+test("an empty background round does not permanently block later stronger rounds", async () => {
+  let mediumId = "";
+  const h = fixture({
+    tokens: 6_000,
+    background: {
+      enabled: true,
+      startPercent: 50,
+      concurrency: 2,
+      maxPasses: 3,
+      minBlockTokens: 1_536,
+      minBlockTokensFloor: 1_024,
+    },
+    middleCompaction: { enabled: false },
+    afterMessages(manager) {
+      manager.appendMessage({
+        role: "assistant",
+        api: "openai-completions",
+        provider: "test",
+        model: "glm-test",
+        content: [{ type: "toolCall", id: "medium-call", name: "bash", arguments: { command: "cat medium" } }],
+        usage: USAGE,
+        stopReason: "toolUse",
+        timestamp: 10,
+      } as AssistantMessage);
+      mediumId = manager.appendMessage({
+        role: "toolResult",
+        toolCallId: "medium-call",
+        toolName: "bash",
+        content: [{ type: "text", text: "m".repeat(5_000) }],
+        isError: false,
+        timestamp: 11,
+      } as ToolResultMessage);
+    },
+  });
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 10));
+  // First background round compresses the larger blocks and skips the 1250-token medium block.
+  assert.equal(await h.runTurn(), undefined);
+  await flush();
+  const first = await h.runTurn();
+  h.applyEntries(first?.entries);
+  const firstMarker = h.manager
+    .getBranch()
+    .find((entry) => entry.type === "custom" && entry.customType === SOFT_PASS_TYPE);
+  assert.ok(firstMarker && firstMarker.type === "custom");
+  assert.equal(
+    h.manager.getBranch().some((entry) => entry.type === "context_edit" && entry.targetId === mediumId),
+    false,
+  );
+  const callsAfterFirst = h.calls.length;
+
+  // Small growth (~100 tokens) lowers threshold only to ~1436, still skipping the medium block.
+  h.manager.appendMessage({ role: "user", content: [{ type: "text", text: "s".repeat(400) }], timestamp: 100 });
+  assert.equal(await h.runTurn(), undefined);
+  await flush();
+  assert.equal(h.calls.length, callsAfterFirst);
+  // Consume the empty completed job.
+  assert.equal(await h.runTurn(), undefined);
+  await flush();
+
+  // Further growth brings total since the last marker above 512 tokens -> floor 1024.
+  h.manager.appendMessage({ role: "user", content: [{ type: "text", text: "g".repeat(2_500) }], timestamp: 101 });
+  assert.equal(await h.runTurn(), undefined);
+  await flush();
+  assert.ok(h.calls.length > callsAfterFirst);
+  const committed = await h.runTurn();
+  assert.ok(
+    committed?.entries?.some((entry) => entry.type === "context_edit" && entry.targetId === mediumId),
+  );
+});

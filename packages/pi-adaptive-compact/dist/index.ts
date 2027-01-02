@@ -23,7 +23,7 @@ import {
   resolveCompactionRoute,
   resolveSoftCompactionPolicy,
   terminalText
-} from "./chunks/chunk-WS2FNT5O.ts";
+} from "./chunks/chunk-IQGW75M5.ts";
 
 // src/adaptive-compact.ts
 import { readFileSync, writeFileSync } from "node:fs";
@@ -3108,7 +3108,7 @@ async function runSoftPasses(params) {
         const data = typeof draft.data === "object" && draft.data !== null ? draft.data : {};
         draft.data = {
           ...data,
-          ...background ? { background: true } : {},
+          ...background ? { background: true, minBlockTokens: policy.minBlockTokens } : {},
           tokensBefore: currentTokens,
           tokensAfter: accepted.finalTokens,
           reductionTokens: Math.max(0, currentTokens - accepted.finalTokens)
@@ -3289,6 +3289,31 @@ async function softNativeCompactionNow(pi, ctx, settings, signal, isCurrent, onP
     onProgress
   });
 }
+function lastBackgroundTokensAfter(branch, modelKey) {
+  let start = 0;
+  for (let index = branch.length - 1; index >= 0; index--) {
+    if (branch[index].type === "compaction") {
+      start = index + 1;
+      break;
+    }
+  }
+  for (let index = branch.length - 1; index >= start; index--) {
+    const entry = branch[index];
+    if (entry.type !== "custom" || entry.customType !== SOFT_PASS_TYPE) continue;
+    const data = typeof entry.data === "object" && entry.data !== null ? entry.data : void 0;
+    if (data?.background !== true || data.model !== modelKey) continue;
+    if (typeof data.tokensAfter === "number" && Number.isFinite(data.tokensAfter)) return data.tokensAfter;
+  }
+  return void 0;
+}
+function backgroundMinBlockTokens(contextEntries, branch, modelKey, high, floorSetting) {
+  const previous = lastBackgroundTokensAfter(branch, modelKey);
+  if (previous === void 0) return high;
+  const currentEstimate = estimateProjectedEntriesTokens(contextEntries, /* @__PURE__ */ new Map());
+  const growth = Math.max(0, currentEstimate - previous);
+  const floor = Math.min(high, Math.max(0, floorSetting));
+  return Math.min(high, Math.max(floor, high - Math.floor(growth)));
+}
 async function backgroundNativeSoftCompaction(pi, ctx, settings, contextEntries, projectedTokens, thresholdTokens, goalTokens, branch, signal, isCurrent, onProgress) {
   if (!settings.enabled) return void 0;
   const model = ctx.model;
@@ -3302,7 +3327,13 @@ async function backgroundNativeSoftCompaction(pi, ctx, settings, contextEntries,
   const backgroundPolicy = {
     ...policy,
     concurrency: policy.background.concurrency,
-    minBlockTokens: policy.background.minBlockTokens
+    minBlockTokens: backgroundMinBlockTokens(
+      contextEntries,
+      branch,
+      `${model.provider}/${model.id}`,
+      policy.background.minBlockTokens,
+      policy.background.minBlockTokensFloor
+    )
   };
   return runSoftPasses({
     pi,
@@ -4859,6 +4890,7 @@ function createAdaptiveCompactExtension(options = {}) {
     };
     const startSoftBackground = (owner, ctx, settings, model, policy, projectedTokens, thresholdTokens, goalTokens, idle) => {
       if (!policy.background.enabled || owner.softBackground || owner.softBackgroundFailed) return;
+      if (softPassCount(ctx.sessionManager.getBranch(), "background") >= policy.background.maxPasses) return;
       clearIdleSoftTimer(owner);
       const branch = ctx.sessionManager.getBranch();
       const snapshotBranch = branch.slice();
@@ -4908,7 +4940,6 @@ function createAdaptiveCompactExtension(options = {}) {
           job.done = true;
           job.drafts = drafts;
           if (owner.softBackground === job) {
-            if (!drafts?.length) owner.softBackgroundFailed = true;
             if (!owner.operation && owners.get(ctx.sessionManager) === owner && !owner.controller.signal.aborted) {
               ctx.ui.setStatus(STATUS_KEY, void 0);
             }
@@ -5223,7 +5254,7 @@ function createAdaptiveCompactExtension(options = {}) {
         const owner = ownerFor(ctx);
         clearIdleSoftTimer(owner);
         const controller = owner.controller;
-        const { showAdaptiveCompactMenu } = await import("./chunks/settings-menu-ANZHJN35.ts");
+        const { showAdaptiveCompactMenu } = await import("./chunks/settings-menu-QISMFMED.ts");
         if (owners.get(ctx.sessionManager) !== owner || controller.signal.aborted) return;
         await showAdaptiveCompactMenu(settingsRuntime, ctx, {
           signal: controller.signal,

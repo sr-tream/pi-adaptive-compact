@@ -2216,7 +2216,7 @@ async function runSoftPasses(params: {
           typeof draft.data === "object" && draft.data !== null ? (draft.data as Record<string, unknown>) : {};
         draft.data = {
           ...data,
-          ...(background ? { background: true } : {}),
+          ...(background ? { background: true, minBlockTokens: policy.minBlockTokens } : {}),
           tokensBefore: currentTokens,
           tokensAfter: accepted.finalTokens,
           reductionTokens: Math.max(0, currentTokens - accepted.finalTokens),
@@ -2446,6 +2446,40 @@ export async function softNativeCompactionNow(
 }
 
 
+function lastBackgroundTokensAfter(branch: readonly SessionEntry[], modelKey: string): number | undefined {
+  let start = 0;
+  for (let index = branch.length - 1; index >= 0; index--) {
+    if (branch[index]!.type === "compaction") {
+      start = index + 1;
+      break;
+    }
+  }
+  for (let index = branch.length - 1; index >= start; index--) {
+    const entry = branch[index]!;
+    if (entry.type !== "custom" || entry.customType !== SOFT_PASS_TYPE) continue;
+    const data =
+      typeof entry.data === "object" && entry.data !== null ? (entry.data as Record<string, unknown>) : undefined;
+    if (data?.background !== true || data.model !== modelKey) continue;
+    if (typeof data.tokensAfter === "number" && Number.isFinite(data.tokensAfter)) return data.tokensAfter;
+  }
+  return undefined;
+}
+
+function backgroundMinBlockTokens(
+  contextEntries: ProjectedEntries,
+  branch: readonly SessionEntry[],
+  modelKey: string,
+  high: number,
+  floorSetting: number,
+): number {
+  const previous = lastBackgroundTokensAfter(branch, modelKey);
+  if (previous === undefined) return high;
+  const currentEstimate = estimateProjectedEntriesTokens(contextEntries, new Map());
+  const growth = Math.max(0, currentEstimate - previous);
+  const floor = Math.min(high, Math.max(0, floorSetting));
+  return Math.min(high, Math.max(floor, high - Math.floor(growth)));
+}
+
 export async function backgroundNativeSoftCompaction(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -2471,7 +2505,13 @@ export async function backgroundNativeSoftCompaction(
   const backgroundPolicy: ResolvedSoftCompactionPolicy = {
     ...policy,
     concurrency: policy.background.concurrency,
-    minBlockTokens: policy.background.minBlockTokens,
+    minBlockTokens: backgroundMinBlockTokens(
+      contextEntries,
+      branch,
+      `${model.provider}/${model.id}`,
+      policy.background.minBlockTokens,
+      policy.background.minBlockTokensFloor,
+    ),
   };
   return runSoftPasses({
     pi,

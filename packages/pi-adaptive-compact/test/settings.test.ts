@@ -253,6 +253,7 @@ test("soft compaction defaults and model policies validate strictly", () => {
       concurrency: 2,
       maxPasses: 3,
       minBlockTokens: 2048,
+      minBlockTokensFloor: 1024,
       idleTriggerMinutes: 5,
     },
     models: {},
@@ -282,6 +283,7 @@ test("soft compaction defaults and model policies validate strictly", () => {
           concurrency: 3,
           maxPasses: 5,
           minBlockTokens: 4096,
+          minBlockTokensFloor: 2048,
           idleTriggerMinutes: 15,
         },
         models: {
@@ -324,6 +326,7 @@ test("soft compaction defaults and model policies validate strictly", () => {
         concurrency: 3,
         maxPasses: 5,
         minBlockTokens: 4096,
+        minBlockTokensFloor: 2048,
         idleTriggerMinutes: 15,
       },
       models: {
@@ -390,6 +393,7 @@ test("soft compaction defaults and model policies validate strictly", () => {
     { background: { maxPasses: 0 } },
     { background: { maxPasses: 11 } },
     { background: { minBlockTokens: -1 } },
+    { background: { minBlockTokensFloor: -1 } },
     { background: { idleTriggerMinutes: -1 } },
     { background: { idleTriggerMinutes: 1441 } },
     { models: [] },

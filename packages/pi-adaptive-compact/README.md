@@ -86,6 +86,7 @@ A small soft-compaction example using the active model as summarizer:
       "concurrency": 2,
       "maxPasses": 3,
       "minBlockTokens": 2048,
+      "minBlockTokensFloor": 1024,
       "idleTriggerMinutes": 5
     },
     "summarizer": "self",
@@ -108,7 +109,8 @@ Main soft-compaction controls:
 - **`concurrency`** — parallel summary requests for foreground/manual soft passes.
 - **`background.enabled`** (default `false`) — prepare soft drafts when occupancy reaches `background.startPercent` (default `50`).
 - **`background.concurrency`** — separate parallel request budget for background summaries. Keep headroom for the main agent if your provider limits concurrent requests.
-- **`background.minBlockTokens`** — separate block-size threshold for background passes (default `2048` vs foreground `1024`), so slower background work skips smaller blocks.
+- **`background.minBlockTokens`** — initial block-size threshold for background passes (default `2048` vs foreground `1024`), so slower background work skips smaller blocks.
+- **`background.minBlockTokensFloor`** — lower bound (default `1024`, range `0–10,000,000`, effectively capped at `background.minBlockTokens`) for dynamically lowering the background threshold on later rounds by the estimated context growth since the latest same-model background pass after the last full compaction; previously skipped blocks become eligible, and block-edited targets stay excluded (whole middle spans may still include their summaries; an empty/over-budget round does not permanently disable retries).
 - **`background.idleTriggerMinutes`** — when idle, start a background soft pass near prompt-cache expiry (about 90% of the model's `promptCache` lifetime, or this fallback in minutes, default `5`, `0` disables). If you return earlier, interactive/RPC input cancels the pending timer; if the drafts already completed while idle, they are applied before your next request. Extension-generated input and background tools (e.g. `bash-tmux`) do not cancel or postpone the idle timer.
 - **Deterministic tool-output deduplication** — before summarization, overlapping `read` tool outputs for the same file keep identical overlapping lines only in the earlier result (the later result gets a compact marker referencing it), and repeated identical tool-call outputs are replaced with a reference to the earlier result.
 - **`maxPasses`** — foreground/blocking soft-pass budget. Background passes use the separate `background.maxPasses` budget.
